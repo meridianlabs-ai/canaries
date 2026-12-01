@@ -38,7 +38,8 @@ cannot be read. If notify cannot read the earlier runs, a red canary shows
 as turned red and none as recovered. If it cannot read a red canary's last
 record, its failures show as changed. If, with the bot token, it cannot read
 the latest table's ts (none in the newest earlier run's notify log), it
-posts a new table, and its count starts at 1.
+posts a new table, and its count starts at 1. If that post fails, it does
+not fall back to the webhook; it warns and posts nothing.
 
 With CANARY_SLACK_BOT_TOKEN and CANARY_SLACK_CHANNEL_ID, the table is a
 Block Kit table with the count line, and each canary that turned red or
@@ -659,11 +660,12 @@ class Slack:
     def threads(self):
         return bool(self.bot_token and self.channel)
 
-    def post(self, text, blocks=None, thread_ts=None, webhook_text=None):
+    def post(self, text, blocks=None, thread_ts=None, webhook_text=None, fallback=True):
         """Post a message; returns its ts when posted with the bot token.
 
         `blocks` go only with the bot token. The webhook gets `webhook_text`,
-        else `text`.
+        else `text`. With `fallback` false, a failed bot post warns and posts
+        nothing, rather than going to the webhook.
         """
         if self.posted:
             time.sleep(1)  # Slack allows about one message a second per channel
@@ -688,6 +690,9 @@ class Slack:
             error = f"chat.postMessage failed: {response.get('error')}"
             if not self.webhook:
                 raise RuntimeError(error)
+            if not fallback:
+                print(f"::warning::{error}; not falling back to the webhook, posting nothing.")
+                return None
             # Still get the post out: webhook from here on, without threads.
             print(f"::warning::{error}; falling back to the webhook without thread replies.")
             self.bot_token = None
@@ -907,14 +912,17 @@ def main():
     # canaries are this table's. Only the bot token's tables carry it, as only
     # they can be edited and leave a `canary-table:` line to read it back
     # from. With no change and no table to edit, a new table goes out, its
-    # count at 1. A re-post is of an earlier run, so it starts at 1.
+    # count at 1, but never through the webhook: that would leave no table to
+    # edit, so each later run would post again. A re-post is of an earlier
+    # run, so it starts at 1.
     red_green = set_hash_of(table)
     latest = latest_table() if slack.threads and not repost else None
     count = latest.count + 1 if latest and latest.red_green == red_green else 1
     count_line = f"\n{count_text(count, run['created_at'])}" if slack.threads else ""
+    must_post = bool(turned_red or changed or recovered or repost)
     ts = None
-    if turned_red or changed or recovered or repost or (slack.threads and not latest):
-        ts = slack.post(text + count_line, table_blocks(text + count_line, table), webhook_text=plain_table(text, table))
+    if must_post or (slack.threads and not latest):
+        ts = slack.post(text + count_line, table_blocks(text + count_line, table), webhook_text=plain_table(text, table), fallback=must_post)
         print(f"Posted the table: {text}")
     elif not slack.threads:
         print("No change, and the webhook can't edit the table; nothing to post.")

@@ -711,6 +711,7 @@ class FakeServices:
         self.posts = []
         self.listings = []
         self.raise_on = None  # a substring of a GET url that should fail
+        self.bot_error = None  # with a value, chat.postMessage answers not ok with it
 
     def __call__(self, url, data=None, headers=None, opener=None, read=None):
         if self.raise_on and self.raise_on in url:  # a GET or a Slack post that fails to reach its server
@@ -718,6 +719,8 @@ class FakeServices:
         if data is not None:
             body = json.loads(data)
             self.posts.append((url, body))
+            if self.bot_error and "chat.postMessage" in url:
+                return json.dumps({"ok": False, "error": self.bot_error})
             return json.dumps({"ok": True, "ts": f"{len(self.posts)}.0"})
         parts = urlsplit(url)
         path, query = parts.path.split("/repos/o/r/", 1)[1], parse_qs(parts.query)
@@ -782,10 +785,11 @@ class Main(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def run_main(self, runs, env, logs=None, raise_on=None):
+    def run_main(self, runs, env, logs=None, raise_on=None, bot_error=None):
         fake = FakeServices(runs)
         fake.logs = logs or {}
         fake.raise_on = raise_on
+        fake.bot_error = bot_error
         out = io.StringIO()
         with mock.patch.dict(os.environ, {**ENV, **env}, clear=True), mock.patch.object(notify, "request", fake), mock.patch.object(notify.time, "sleep"), contextlib.redirect_stdout(out):
             try:
@@ -918,6 +922,26 @@ class Main(unittest.TestCase):
         self.assertIn("::warning::no table in the last run's notify log", self.output)
         self.assertEqual(notify.table_record(self.output), ("1.0", 1, red_green(a="red", b="green"), ""))
         self.assertEqual(self.records()["a"].state, "red")  # the state still goes to the next run
+
+    def test_a_failing_post_with_no_table_found_never_falls_back(self):
+        """The bot fails and the webhook is set. A run with no change and no
+        table to edit warns and posts nothing, so repeated runs never post
+        through the webhook. A turned-red or recovered table still falls back."""
+        env = {**self.BOT, **self.WEBHOOK}
+        logs = {}
+        posts = self.run_main(self.quiet_runs(logs, table=""), env, logs, bot_error="invalid_blocks")
+        self.assertEqual([url for url, _ in posts], ["https://slack.com/api/chat.postMessage"])
+        self.assertIn("::warning::chat.postMessage failed: invalid_blocks; not falling back to the webhook, posting nothing.", self.output)
+        self.assertIsNone(notify.table_record(self.output))
+        # The next run reads this run's log, finds no table again, and again posts nothing.
+        logs = {}
+        posts = self.run_main(self.quiet_runs(logs, table=self.output), env, logs, bot_error="invalid_blocks")
+        self.assertEqual([url for url, _ in posts], ["https://slack.com/api/chat.postMessage"])
+        for a_before, a_now, line in (("success", "failure", "Turned red: a."), ("failure", "success", "Recovered: a.")):
+            runs = {100: [job("a", a_now, id=1, run_id=100)], 99: [job("a", a_before, id=11, run_id=99)]}
+            posts = self.run_main(runs, env, bot_error="invalid_blocks")
+            self.assertEqual([url for url, _ in posts][:2], ["https://slack.com/api/chat.postMessage", "https://hooks.example/x"])
+            self.assertIn(line, posts[1][1]["text"])
 
     def test_a_change_line_longer_than_a_log_line_is_read_back(self):
         """All 15 canaries change in one run: 10 turn red, 5 have changed
@@ -1567,6 +1591,20 @@ class SlackFallback(unittest.TestCase):
         )
         # The webhook gets the plain table, without blocks.
         self.assertEqual(calls[1][1], {"text": "table\nplain lines", "unfurl_links": False, "unfurl_media": False})
+
+    def test_a_failing_bot_post_without_fallback_posts_nothing(self):
+        calls = []
+
+        def fake_request(url, data=None, headers=None):
+            calls.append(url)
+            return json.dumps({"ok": False, "error": "invalid_blocks"}).encode()
+
+        slack = notify.Slack("xoxb-test", "C123", "https://hooks.example/abc")
+        out = io.StringIO()
+        with mock.patch.object(notify, "request", fake_request), contextlib.redirect_stdout(out):
+            self.assertIsNone(slack.post("table", fallback=False))
+        self.assertEqual(calls, ["https://slack.com/api/chat.postMessage"])
+        self.assertIn("::warning::chat.postMessage failed: invalid_blocks; not falling back", out.getvalue())
 
     def test_a_failing_bot_post_without_a_webhook_raises(self):
         slack = notify.Slack("xoxb-test", "C123", None)
