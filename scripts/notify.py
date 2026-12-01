@@ -13,8 +13,10 @@ when a canary recovers, whatever schedule started the run. Its text line
 names those changes. Otherwise notify edits the latest table, so that its
 cells link the newest runs. Under the text line, a count line says how many
 runs in a row have had the same red and green canaries, and the time of the
-latest: a canary that turns red or recovers starts it again at 1; a new table
-for changed failed tests, and each edit, add one. Standard library only.
+latest. A run whose set of (canary, red or green) pairs matches the latest
+table's adds one to its count, whether it edits that table or posts a new
+one for changed failed tests. Any other run starts the count at 1: a canary
+turned red, recovered, was added or was removed. Standard library only.
 
 A red part's failed tests come from the `canary-failed:` lines its job writes
 from the pytest JUnit report. The failure set of a canary is the (part,
@@ -22,20 +24,21 @@ test id) pairs of its red parts; a red part with no ids counts as one "red,
 no test ids" item. notify keeps its state in its own job log: one
 `canary-notify: <canary> <state> <hash>` line per canary that ran, which the
 next run reads to compare failure sets, and one `canary-table: <ts> <count>
-<text>` line for the table it posted or edited, which the next run edits. An
-edit updates the counts in the text line and keeps its changes, so that a
-reader of the channel never misses them; the cells, their links and the count
-line update too. A `canary-table:` line from before the count reads as
-count 1.
+<set hash> <text>` line for the table it posted or edited, which the next run
+edits. The set hash is a short hash of the table's (canary, red or green)
+pairs. An edit updates the counts in the text line and keeps its changes, so
+that a reader of the channel never misses them; the cells, their links and
+the count line update too. A `canary-table:` line from before the count has
+no set hash, so the next run's count starts at 1.
 
 A canary's previous state, red or green, comes from the earlier runs' job
 results. The `canary-notify:` record only compares a red canary's failed
 tests. So a canary that recovers shows as recovered even when its record
 cannot be read. If notify cannot read the earlier runs, a red canary shows
 as turned red and none as recovered. If it cannot read a red canary's last
-record, its failures show as changed. If it cannot read the latest table's
-ts (none in the newest earlier run's notify log), it posts a new table, and
-its count starts at 1.
+record, its failures show as changed. If, with the bot token, it cannot read
+the latest table's ts (none in the newest earlier run's notify log), it
+posts a new table, and its count starts at 1.
 
 With CANARY_SLACK_BOT_TOKEN and CANARY_SLACK_CHANNEL_ID, the table is a
 Block Kit table with the count line, and each canary that turned red or
@@ -105,10 +108,10 @@ JOB_NAME = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)(?: \(([A-Za-z0-9][A-Za-z0-9
 # The state lines this script writes and its next run reads. Runs before the
 # table also wrote a repeat count and a ts after the hash; they are ignored.
 RECORD = re.compile(r"canary-notify: ([A-Za-z0-9][A-Za-z0-9._-]*) (red|green) (-|[0-9a-f]{64})(?: \d+ (?:-|\d+\.\d+))?")
-# The table's ts, its count (absent in lines from before the count), and its
-# text line, whose changes are kept when a later run edits it. Canary names
-# hold only [A-Za-z0-9._-].
-TABLE = re.compile(r"canary-table: (\d+\.\d+) (?:(\d+) )?Canaries: \d+ red, \d+ green\.([A-Za-z0-9 ,.:_-]*)")
+# The table's ts, its count and set hash (absent in lines from before the
+# count), and its text line, whose changes are kept when a later run edits
+# it. Canary names hold only [A-Za-z0-9._-].
+TABLE = re.compile(r"canary-table: (\d+\.\d+) (?:(\d+) ([0-9a-f]{12}) )?Canaries: \d+ red, \d+ green\.([A-Za-z0-9 ,.:_-]*)")
 
 
 # --- state ------------------------------------------------------------------
@@ -373,17 +376,30 @@ def records(log):
     return {match.group(1): Record(*match.groups()) for match in matches if match}
 
 
-def table_line(ts, count, text):
+def set_hash_of(cells):
+    """A short hash of the table's (canary, red or green) pairs, which the next
+    run compares to decide whether its count goes on."""
+    text = "\n".join(sorted(f"{cell.canary} {cell.state}" for cell in cells))
+    return hashlib.sha256(text.encode()).hexdigest()[:12]
+
+
+def table_line(ts, count, red_green, text):
     """The `canary-table:` log line for the table this run posted or edited."""
-    return f"{TABLE_MARKER}{ts} {count} {text}"
+    return f"{TABLE_MARKER}{ts} {count} {red_green} {text}"
+
+
+TableRecord = namedtuple("TableRecord", "ts count red_green changes")
 
 
 def table_record(log):
-    """(ts, count, changes) from the last `canary-table:` line of a notify
-    job's log, or None. count is 1 for a line without one. changes is the text
-    line after its counts, "" for none. The line is read whole: with many
-    changes it is longer than LINE_CHARS."""
-    found = [(ts, int(count or 1), changes) for ts, count, changes in (match.groups() for match in (TABLE.fullmatch(clean(line, limit=None)) for line in log.splitlines()) if match)]
+    """The TableRecord from the last `canary-table:` line of a notify job's
+    log, or None. A line from before the count has count 1 and red_green None.
+    changes is the text line after its counts, "" for none. The line is read
+    whole: with many changes it is longer than LINE_CHARS."""
+    found = [
+        TableRecord(ts, int(count or 1), red_green, changes)
+        for ts, count, red_green, changes in (match.groups() for match in (TABLE.fullmatch(clean(line, limit=None)) for line in log.splitlines()) if match)
+    ]
     return found[-1] if found else None
 
 
@@ -813,7 +829,7 @@ def main():
         return record
 
     def latest_table():
-        """(ts, count, changes) of the table the newest earlier run's notify job
+        """The TableRecord of the table the newest earlier run's notify job
         posted or edited, or None if it can't be read."""
         try:
             jobs = next(iter(github.history(run)), [])
@@ -887,12 +903,14 @@ def main():
     # so their change shows again next run.
     reported = sorted(turned_red + changed)
     print("\n".join(line for name, line in state_lines.items() if name not in reported))
-    # The count keeps going from the latest table unless a canary turned red
-    # or recovered. Only the bot token's tables carry it, as only they can
-    # be edited and leave a `canary-table:` line to read it back from. With
-    # no change and no table to edit, a new table goes out, its count at 1.
-    latest = latest_table() if slack.threads and not (turned_red or recovered or repost) else None
-    count = latest[1] + 1 if latest else 1
+    # The count goes on from the latest table only if its red and green
+    # canaries are this table's. Only the bot token's tables carry it, as only
+    # they can be edited and leave a `canary-table:` line to read it back
+    # from. With no change and no table to edit, a new table goes out, its
+    # count at 1. A re-post is of an earlier run, so it starts at 1.
+    red_green = set_hash_of(table)
+    latest = latest_table() if slack.threads and not repost else None
+    count = latest.count + 1 if latest and latest.red_green == red_green else 1
     count_line = f"\n{count_text(count, run['created_at'])}" if slack.threads else ""
     ts = None
     if turned_red or changed or recovered or repost or (slack.threads and not latest):
@@ -901,12 +919,11 @@ def main():
     elif not slack.threads:
         print("No change, and the webhook can't edit the table; nothing to post.")
     else:
-        ts, _, changes = latest
-        text = summary_text(table) + changes
+        ts, text = latest.ts, summary_text(table) + latest.changes
         print(f"No change; editing the table at {ts}: this run's counts, its changes kept.")
         slack.update(ts, text + count_line, table_blocks(text + count_line, table))
     if ts:
-        print(table_line(ts, count, text))
+        print(table_line(ts, count, red_green, text))
     print("\n".join(state_lines[name] for name in reported if name in state_lines))
     for name in reported if ts else []:
         reply(name, now_parts[name], "turned red" if name in turned_red else "failures changed", ts)
