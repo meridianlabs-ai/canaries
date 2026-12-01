@@ -669,14 +669,21 @@ class FailureSet(unittest.TestCase):
         text = "Canaries: 1 red, 2 green. Turned red: inspect_ai."
         log = "\n".join(
             [
-                line("00:00", "canary-table: 1.5 Canaries: 0 red, 3 green."),
+                line("00:00", "canary-table: 1.5 4 Canaries: 0 red, 3 green."),
                 line("00:00", "canary-table: 2.5 Canaries: <!channel>"),  # not a text line notify writes
-                line("00:01", notify.table_line("1700000000.5", text)),
+                line("00:01", notify.table_line("1700000000.5", 7, text)),
                 line("00:01", "canary-table: 3.5"),  # no text line
             ]
         )
-        self.assertEqual(notify.table_record(log), ("1700000000.5", " Turned red: inspect_ai."))
-        self.assertEqual(notify.table_record(line("00:00", "canary-table: 1.5 Canaries: 0 red, 3 green.")), ("1.5", ""))
+        self.assertEqual(notify.table_record(log), ("1700000000.5", 7, " Turned red: inspect_ai."))
+        self.assertEqual(notify.table_record(line("00:00", "canary-table: 1.5 4 Canaries: 0 red, 3 green.")), ("1.5", 4, ""))
+
+    def test_a_table_line_from_before_the_count_reads_as_count_1(self):
+        self.assertEqual(notify.table_record(line("00:00", "canary-table: 1.5 Canaries: 0 red, 3 green. Recovered: a.")), ("1.5", 1, " Recovered: a."))
+
+    def test_count_text(self):
+        self.assertEqual(notify.count_text(1, "2026-12-01T08:01:23Z"), "Same red/green set for 1 run, latest 08:01 UTC.")
+        self.assertEqual(notify.count_text(7, "2026-12-01T08:01:23Z"), "Same red/green set for 7 runs, latest 08:01 UTC.")
         self.assertIsNone(notify.table_record(line("00:00", "canary-notify: a green -")))
 
 
@@ -750,6 +757,12 @@ def texts(posts):
     return [body["text"] for _, body in posts]
 
 
+def counted(text, runs=1):
+    """A bot table's text: its line, then the count line for the current run,
+    which FakeServices creates at 04:00 UTC."""
+    return f"{text}\nSame red/green set for {runs} run{'s' if runs != 1 else ''}, latest 04:00 UTC."
+
+
 class Main(unittest.TestCase):
     names = []  # the canary files main() sees
 
@@ -776,7 +789,7 @@ class Main(unittest.TestCase):
 
     BOT = {"SLACK_BOT_TOKEN": "xoxb", "SLACK_CHANNEL_ID": "C1"}
     WEBHOOK = {"SLACK_WEBHOOK_URL": "https://hooks.example/x"}
-    NIGHTLY = {"SCHEDULE": notify.NIGHTLY}
+    NIGHTLY = {"SCHEDULE": "30 5 * * *"}  # the nightly schedule, which notify no longer treats differently
 
     def test_turning_red_posts_a_table_and_a_threaded_reply(self):
         failing_steps = CANARY_STEPS + [step("Test", "failure", "00:09", "06:31", 5)]
@@ -784,14 +797,15 @@ class Main(unittest.TestCase):
         runs = {
             100: [job("plan", "success", id=1, run_id=100), job("inspect_ai", "failure", id=2, run_id=100, steps=failing_steps), job("other", "failure", id=3, run_id=100), job("notify", None, id=4, run_id=100)],
             # `other` was already red with the same failures last run, so only inspect_ai changed.
-            99: [job("plan", "success", id=5, run_id=99), job("inspect_ai", "success", id=6, run_id=99, steps=CANARY_STEPS), job("other", "failure", id=7, run_id=99), notified(99, red_record("other") + "\ncanary-table: 1.5 Canaries: 1 red, 1 green.", logs, 8)],
+            99: [job("plan", "success", id=5, run_id=99), job("inspect_ai", "success", id=6, run_id=99, steps=CANARY_STEPS), job("other", "failure", id=7, run_id=99), notified(99, red_record("other") + "\ncanary-table: 1.5 5 Canaries: 1 red, 1 green.", logs, 8)],
         }
         posts = self.run_main(runs, self.BOT, logs)
         self.assertEqual(len(posts), 2)
         (url, table), (_, reply) = posts
         self.assertEqual(url, "https://slack.com/api/chat.postMessage")
         self.assertEqual(table["channel"], "C1")
-        self.assertEqual(table["text"], "Canaries: 2 red, 0 green. Turned red: inspect_ai.")
+        # Turning red starts the count again, whatever the latest table's count was.
+        self.assertEqual(table["text"], counted("Canaries: 2 red, 0 green. Turned red: inspect_ai."))
         self.assertEqual(
             table_rows(table["blocks"]),
             [[("ai", "https://github.com/o/r/actions/runs/100/job/2"), ("other", "https://github.com/o/r/actions/runs/100/job/3")], ["red_circle", "red_circle"]],
@@ -807,7 +821,7 @@ class Main(unittest.TestCase):
         # One record per canary with a result, and the new table's ts.
         self.assertEqual(self.records()["inspect_ai"], notify.Record("inspect_ai", "red", notify.set_hash({("", "tests/t.py::test_x")})))
         self.assertEqual(self.records()["other"], notify.Record("other", "red", notify.set_hash({("", notify.NO_TEST_IDS)})))
-        self.assertEqual(notify.table_record(self.output)[0], "1.0")
+        self.assertEqual(notify.table_record(self.output)[:2], ("1.0", 1))
 
     def quiet_runs(self, logs, table="canary-table: 1700000000.5 Canaries: 2 red, 1 green. Turned red: a, c."):
         """a stays red with the same failures, b stays green, c didn't run this time."""
@@ -824,9 +838,10 @@ class Main(unittest.TestCase):
         url, body = posts[0]
         self.assertEqual(url, "https://slack.com/api/chat.update")
         self.assertEqual(body["ts"], "1700000000.5")
-        # The edit has this run's counts and keeps the table's changes.
-        self.assertEqual(body["text"], "Canaries: 1 red, 2 green. Turned red: a, c.")
-        self.assertEqual(body["blocks"][0]["text"]["text"], "Canaries: 1 red, 2 green. Turned red: a, c.")
+        # The edit has this run's counts and keeps the table's changes. The
+        # table's line has no count (written before the count), so it reads as 1.
+        self.assertEqual(body["text"], counted("Canaries: 1 red, 2 green. Turned red: a, c.", 2))
+        self.assertEqual(body["blocks"][0]["text"]["text"], counted("Canaries: 1 red, 2 green. Turned red: a, c.", 2))
         # c didn't run, so its cell links its last run.
         self.assertEqual(
             table_rows(body["blocks"])[0],
@@ -835,17 +850,23 @@ class Main(unittest.TestCase):
         self.assertEqual(self.records()["a"], notify.Record("a", "red", notify.set_hash({("", notify.NO_TEST_IDS)})))
         self.assertEqual(self.records()["b"], notify.Record("b", "green", "-"))
         self.assertNotIn("c", self.records())
-        self.assertIn("canary-table: 1700000000.5 Canaries: 1 red, 2 green. Turned red: a, c.", self.output)  # the next run edits it too
+        self.assertIn("canary-table: 1700000000.5 2 Canaries: 1 red, 2 green. Turned red: a, c.", self.output)  # the next run edits it too
 
-    def test_no_change_without_a_readable_table_posts_nothing(self):
-        """As on the webhook path, a table goes out only on a change or the
-        nightly run. So a bot post that fell back to the webhook, and left no
-        table to edit, is not followed by a table on every run."""
+    def test_each_edit_adds_one_to_the_count(self):
+        logs = {}
+        posts = self.run_main(self.quiet_runs(logs, table="canary-table: 1700000000.5 6 Canaries: 2 red, 1 green. Turned red: a, c."), self.BOT, logs)
+        self.assertEqual(texts(posts), [counted("Canaries: 1 red, 1 green. Turned red: a, c.", 7)])
+        self.assertIn("canary-table: 1700000000.5 7 Canaries: 1 red, 1 green. Turned red: a, c.", self.output)
+
+    def test_no_change_without_a_readable_table_posts_a_new_one(self):
+        """With no table to edit, a run with no change posts a new table, its
+        count at 1, with no reply."""
         logs = {}
         posts = self.run_main(self.quiet_runs(logs, table=""), {**self.BOT, **self.WEBHOOK}, logs)
-        self.assertEqual(posts, [])
+        self.assertEqual([url for url, _ in posts], ["https://slack.com/api/chat.postMessage"])
+        self.assertEqual(texts(posts), [counted("Canaries: 1 red, 1 green.")])
         self.assertIn("::warning::no table in the last run's notify log", self.output)
-        self.assertIsNone(notify.table_record(self.output))
+        self.assertEqual(notify.table_record(self.output), ("1.0", 1, ""))
         self.assertEqual(self.records()["a"].state, "red")  # the state still goes to the next run
 
     def test_a_change_line_longer_than_a_log_line_is_read_back(self):
@@ -864,11 +885,11 @@ class Main(unittest.TestCase):
         }
         posts = self.run_main(runs, self.BOT, logs)
         text = f"Canaries: 15 red, 0 green. Turned red: {', '.join(new)}. Failures changed: {', '.join(changed)}."
-        self.assertEqual(texts(posts)[0], text)
+        self.assertEqual(texts(posts)[0], counted(text))
         # The fake Slack's ts is short; a real one makes the line longer than LINE_CHARS.
         log = self.output.replace("canary-table: 1.0 ", "canary-table: 1763876000.123456 ")
-        self.assertGreater(len(notify.table_line("1763876000.123456", text)), notify.LINE_CHARS)
-        self.assertEqual(notify.table_record(log), ("1763876000.123456", text.removeprefix("Canaries: 15 red, 0 green.")))
+        self.assertGreater(len(notify.table_line("1763876000.123456", 1, text)), notify.LINE_CHARS)
+        self.assertEqual(notify.table_record(log), ("1763876000.123456", 1, text.removeprefix("Canaries: 15 red, 0 green.")))
         # The next run, with no change, edits that table and keeps its changes.
         logs = {}
         runs = {
@@ -876,10 +897,10 @@ class Main(unittest.TestCase):
             99: [job(name, "failure", id=100 + i, run_id=99) for i, name in enumerate(names)] + [notified(99, log, logs, 200)],
         }
         posts = self.run_main(runs, self.BOT, logs)
-        self.assertEqual([(url, body["ts"], body["text"]) for url, body in posts], [("https://slack.com/api/chat.update", "1763876000.123456", text)])
+        self.assertEqual([(url, body["ts"], body["text"]) for url, body in posts], [("https://slack.com/api/chat.update", "1763876000.123456", counted(text, 2))])
 
     def test_a_failed_post_leaves_only_its_changes_to_the_next_run(self):
-        """The nightly post fails with a..e steadily red and f turned red. Only
+        """The post fails with a..e steadily red and f turned red. Only
         f's state is withheld, so the next run reports f again (as changed
         failures: the job results already show it red) and not a..e."""
         steady, names = list("abcde"), list("abcdef")
@@ -890,7 +911,7 @@ class Main(unittest.TestCase):
             + [notified(99, "\n".join(red_record(name) for name in steady), logs, 90)],
         }
         with self.assertRaises(notify.urllib.error.URLError):
-            self.run_main(runs, {**self.BOT, **self.NIGHTLY}, logs, raise_on="chat.postMessage")
+            self.run_main(runs, self.BOT, logs, raise_on="chat.postMessage")
         self.assertEqual(sorted(self.records()), steady)
         self.assertIsNone(notify.table_record(self.output))
         logs = {}
@@ -900,16 +921,15 @@ class Main(unittest.TestCase):
         }
         posts = self.run_main(runs, self.BOT, logs)
         self.assertEqual(len(posts), 2)
-        self.assertEqual(texts(posts)[0], "Canaries: 6 red, 0 green. Failures changed: f.")
+        self.assertEqual(texts(posts)[0], counted("Canaries: 6 red, 0 green. Failures changed: f."))
         self.assertTrue(texts(posts)[1].startswith("Canary `f` failures changed."))
 
-    def test_the_nightly_run_always_posts_a_new_table(self):
+    def test_the_nightly_run_is_like_any_other(self):
         logs = {}
         posts = self.run_main(self.quiet_runs(logs), {**self.BOT, **self.NIGHTLY}, logs)
-        self.assertEqual([url for url, _ in posts], ["https://slack.com/api/chat.postMessage"])
-        self.assertEqual(posts[0][1]["text"], "Canaries: 1 red, 1 green.")
-        posts = self.run_main(self.quiet_runs(logs), {**self.WEBHOOK, **self.NIGHTLY}, logs)
-        self.assertEqual(texts(posts), ["Canaries: 1 red, 1 green.\n🔴 <https://github.com/o/r/actions/runs/100/job/1|a>  🟢 <https://github.com/o/r/actions/runs/100/job/2|b>"])
+        self.assertEqual([url for url, _ in posts], ["https://slack.com/api/chat.update"])
+        self.assertEqual(posts[0][1]["text"], counted("Canaries: 1 red, 1 green. Turned red: a, c.", 2))
+        self.assertEqual(self.run_main(self.quiet_runs(logs), {**self.WEBHOOK, **self.NIGHTLY}, logs), [])
 
     def test_no_change_on_the_webhook_posts_nothing(self):
         logs = {}
@@ -921,6 +941,16 @@ class Main(unittest.TestCase):
         self.assertEqual(posts, [])
         self.assertIn("::warning::chat.update failed:", self.output)
         self.assertEqual(notify.table_record(self.output)[0], "1700000000.5")
+
+    def test_recovery_starts_the_count_again(self):
+        logs = {}
+        runs = {
+            100: [job("a", "success", id=1, run_id=100), job("b", "success", id=2, run_id=100)],
+            99: [job("a", "failure", id=11, run_id=99), job("b", "success", id=12, run_id=99), notified(99, f"{red_record('a')}\ncanary-table: 1700000000.5 9 Canaries: 1 red, 1 green.", logs, 90)],
+        }
+        posts = self.run_main(runs, self.BOT, logs)
+        self.assertEqual(texts(posts), [counted("Canaries: 0 red, 2 green. Recovered: a.")])
+        self.assertEqual(notify.table_record(self.output), ("1.0", 1, " Recovered: a."))
 
     def test_recovery_through_the_webhook(self):
         runs = {100: [job("a", "success", id=5, run_id=100)], 99: [job("a", "skipped", run_id=99)], 98: [job("a", "failure", run_id=98)]}
@@ -938,8 +968,8 @@ class Main(unittest.TestCase):
             100: [job("plan", "success", run_id=100), job("fast", "success", id=1, run_id=100)],
             99: [job("fast", "success", id=2, run_id=99), job("nightly (x)", "failure", id=3, run_id=99), job("nightly (y)", "success", id=4, run_id=99)],
         }
-        posts = self.run_main(runs, {**self.BOT, **self.NIGHTLY})
-        self.assertEqual(posts[0][1]["text"], "Canaries: 1 red, 1 green.")
+        posts = self.run_main(runs, self.BOT)  # no table to edit, so a new one
+        self.assertEqual(posts[0][1]["text"], counted("Canaries: 1 red, 1 green."))
         self.assertEqual(
             table_rows(posts[0][1]["blocks"]),
             [[("fast", "https://github.com/o/r/actions/runs/100/job/1"), ("nightly", "https://github.com/o/r/actions/runs/99")], ["large_green_circle", "red_circle"]],
@@ -958,7 +988,7 @@ class Main(unittest.TestCase):
         # Still red since run 98, but a re-post shows it as turned red anyway.
         self.assertEqual(len(posts), 2)
         (_, table), (_, reply) = posts
-        self.assertEqual(table["text"], "Canaries: 1 red, 1 green. Turned red: inspect_ai.")
+        self.assertEqual(table["text"], counted("Canaries: 1 red, 1 green. Turned red: inspect_ai."))
         self.assertIn("actions/runs/99/job/6", reply["text"])
         self.assertIn("tests/t.py::test_x", reply["text"])
 
@@ -1062,7 +1092,7 @@ class Main(unittest.TestCase):
         posts = self.run_main(runs, self.BOT, logs)
         self.assertEqual(len(posts), 2)
         (_, table), (_, reply) = posts
-        self.assertEqual(table["text"], "Canaries: 1 red, 1 green. Turned red: a.")
+        self.assertEqual(table["text"], counted("Canaries: 1 red, 1 green. Turned red: a."))
         self.assertEqual(table_rows(table["blocks"])[0][0], ("a", "https://github.com/o/r/actions/runs/100"))  # the run, listing every part
         self.assertEqual(reply["thread_ts"], "1.0")
         text = reply["text"]
@@ -1094,7 +1124,7 @@ class Main(unittest.TestCase):
             99: [job("a (x)", "failure", id=21, run_id=99), job("a (y)", "success", id=22, run_id=99), notified(99, red_record("a", ("x", notify.NO_TEST_IDS)), logs, 29)],
         }
         posts = self.run_main(runs, self.BOT, logs)
-        self.assertEqual(texts(posts)[0], "Canaries: 1 red, 0 green. Failures changed: a.")
+        self.assertEqual(texts(posts)[0], counted("Canaries: 1 red, 0 green. Failures changed: a."))
         self.assertTrue(texts(posts)[1].startswith("Canary `a` failures changed."))
         self.assertEqual(self.records()["a"], notify.Record("a", "red", notify.set_hash({("y", notify.NO_TEST_IDS)})))
         # A part that didn't run leaves the canary green, which stays quiet after green.
@@ -1143,7 +1173,7 @@ class Main(unittest.TestCase):
             99: [job("b", "success", run_id=99), job("a", "success", run_id=99), job("c", "failure", run_id=99), job("d", "failure", run_id=99), notified(99, red_record("c", ("", "old")), logs, 9)],
         }
         posts = self.run_main(runs, self.BOT, logs)
-        self.assertEqual(texts(posts)[0], "Canaries: 3 red, 1 green. Turned red: a, b. Failures changed: c. Recovered: d.")
+        self.assertEqual(texts(posts)[0], counted("Canaries: 3 red, 1 green. Turned red: a, b. Failures changed: c. Recovered: d."))
         # One reply for each canary that turned red or whose failures changed, by name,
         # each directly under the table: Slack threads are one level deep.
         self.assertEqual([t.split(".")[0] for t in texts(posts)[1:]], ["Canary `a` turned red", "Canary `b` turned red", "Canary `c` failures changed"])
@@ -1163,8 +1193,8 @@ class Main(unittest.TestCase):
         self.assertEqual(self.run_main({}, {"TEST_SLACK": "true"}), [])
 
     def test_a_red_nightly_canary_rechecked_every_2_hours(self):
-        """Nightly red, then 2-hour re-checks red, red, green: a table on each
-        nightly run, one when it turns red, one when it recovers. Each run's
+        """Nightly red, then 2-hour re-checks red, red, green: a table when it
+        turns red and one when it recovers; the nightly runs are like any other. Each run's
         notify records feed the next, so the repeated reds are quiet."""
         posts = []
         for now, (schedule, _) in enumerate(RECHECK_TIMELINE):
@@ -1174,14 +1204,14 @@ class Main(unittest.TestCase):
         self.assertEqual(
             posts,
             [
-                ["Canaries: 0 red, 2 green."],
+                [],
                 [],
                 ["Canaries: 1 red, 1 green. Turned red: n."],
                 [],
                 [],
                 ["Canaries: 0 red, 2 green. Recovered: n."],
                 [],
-                ["Canaries: 0 red, 2 green."],
+                [],
             ],
         )
 
@@ -1191,20 +1221,22 @@ class Main(unittest.TestCase):
         logs = {12: canary_log(test_output=[f"canary-failed: {i}" for i in now_ids] + list(logs_before))}
         runs = {
             100: [job("a", "failure", id=12, run_id=100)],
-            99: [job("a", "failure", id=22, run_id=99), notified(99, record + "\ncanary-table: 1700000000.5 Canaries: 1 red, 0 green. Turned red: a.", logs, 29)],
+            99: [job("a", "failure", id=22, run_id=99), notified(99, record + "\ncanary-table: 1700000000.5 3 Canaries: 1 red, 0 green. Turned red: a.", logs, 29)],
         }
         return self.run_main(runs, env, logs)
 
     def test_the_same_failures_edit_the_table(self):
         posts = self.red_again(["t1", "t2"], red_record("a", ("", "t1"), ("", "t2")), self.BOT)
         self.assertEqual([url for url, _ in posts], ["https://slack.com/api/chat.update"])
-        self.assertEqual(posts[0][1]["text"], "Canaries: 1 red, 0 green. Turned red: a.")
+        self.assertEqual(posts[0][1]["text"], counted("Canaries: 1 red, 0 green. Turned red: a.", 4))
 
     def test_an_added_failure_posts_a_new_table(self):
         posts = self.red_again(["t1", "t2"], red_record("a", ("", "t1")), self.BOT)
         self.assertEqual(len(posts), 2)  # a new table and its reply, not an edit
         self.assertEqual(posts[0][0], "https://slack.com/api/chat.postMessage")
-        self.assertEqual(posts[0][1]["text"], "Canaries: 1 red, 0 green. Failures changed: a.")
+        # Only the failed tests changed, not the red and green canaries: the new table keeps counting.
+        self.assertEqual(posts[0][1]["text"], counted("Canaries: 1 red, 0 green. Failures changed: a.", 4))
+        self.assertEqual(notify.table_record(self.output), ("1.0", 4, " Failures changed: a."))
         self.assertEqual(self.records()["a"], notify.Record("a", "red", notify.set_hash({("", "t1"), ("", "t2")})))
 
     def test_a_removed_failure_posts_a_new_table(self):
