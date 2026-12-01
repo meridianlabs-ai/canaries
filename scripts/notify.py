@@ -923,7 +923,7 @@ def main():
     ts = None
     if must_post or (slack.threads and not latest):
         ts = slack.post(text + count_line, table_blocks(text + count_line, table), webhook_text=plain_table(text, table), fallback=must_post)
-        print(f"Posted the table: {text}")
+        print(f"Posted the table: {text}" if ts or must_post else "Posted no table.")
     elif not slack.threads:
         print("No change, and the webhook can't edit the table; nothing to post.")
     else:

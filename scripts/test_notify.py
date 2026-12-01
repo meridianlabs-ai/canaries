@@ -932,6 +932,7 @@ class Main(unittest.TestCase):
         posts = self.run_main(self.quiet_runs(logs, table=""), env, logs, bot_error="invalid_blocks")
         self.assertEqual([url for url, _ in posts], ["https://slack.com/api/chat.postMessage"])
         self.assertIn("::warning::chat.postMessage failed: invalid_blocks; not falling back to the webhook, posting nothing.", self.output)
+        self.assertIn("Posted no table.", self.output)
         self.assertIsNone(notify.table_record(self.output))
         # The next run reads this run's log, finds no table again, and again posts nothing.
         logs = {}
