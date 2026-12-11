@@ -109,12 +109,12 @@ jobs:
       # The shared setup-uv holds the one uv pin (0.13.5) for all Meridian
       # callers. actions-cache: none keeps a canary off the Actions cache, so an
       # unvetted release can't poison it.
-      - uses: meridianlabs-ai/actions/setup-uv@40b7c888e3a8c34a083e8354099b18d1d7e936a0 # main, 2026-11-02
+      - uses: meridianlabs-ai/actions/setup-uv@65bbc8a234e056e15d39c813ac8788d5f81f1a96 # main, 2026-11-02
         with:
           python-version: ${{ matrix.python }}
           actions-cache: none
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: ${{ matrix.node }}
         with:
           node-version: ${{ matrix.node }}
@@ -132,7 +132,7 @@ jobs:
       # if any, install everything else (JavaScript, system packages).
       - name: Install the newest releases
         if: ${{ matrix.install-with.versions }}
-        uses: meridianlabs-ai/actions/install-python-dependencies@40b7c888e3a8c34a083e8354099b18d1d7e936a0 # main, 2026-11-02
+        uses: meridianlabs-ai/actions/install-python-dependencies@65bbc8a234e056e15d39c813ac8788d5f81f1a96 # main, 2026-11-02
         # uv applies the repo's [tool.uv.sources] also with --no-config, so a
         # path or workspace source the install requests is used as in the repo's
         # own CI. Do not set UV_NO_SOURCES.
