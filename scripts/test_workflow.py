@@ -266,19 +266,16 @@ class SecretsWorkflow(unittest.TestCase):
         self.assertNotIn("environment", job)
         self.assertEqual(job.get("permissions", {}), {})
 
-    def test_the_job_env_holds_one_boolean_and_only_the_failure_path_reads_the_context(self):
+    def test_the_only_secrets_reference_is_one_boolean_in_the_job_env(self):
         # The top level names no secret. The job's env gets one boolean that
-        # compares the values inside the expression. Every step runs only when
-        # it is `true`; only the failing step reads the whole context, to name
-        # the extra secrets. The workflow's own `name` is the word `secrets`.
+        # compares the values inside the expression; no step names a secret.
+        # The workflow's own `name` is the word `secrets`, so skip it here.
         top = {k: v for k, v in self.workflow.items() if k not in ("jobs", "name")}
         self.assertFalse(SECRETS.search(text(top)))
         job = self.jobs["no-secrets"]
         self.assertEqual(job["env"], {"OTHER_SECRET_VISIBLE": "${{ join(secrets.*, '') != secrets.GITHUB_TOKEN }}"})
-        for step in job["steps"]:
-            self.assertEqual(step.get("if"), "env.OTHER_SECRET_VISIBLE == 'true'")
-        with_secrets = [s for s in job["steps"] if SECRETS.search(text(s))]
-        self.assertEqual([s["env"] for s in with_secrets], [{"SECRETS_JSON": "${{ toJSON(secrets) }}"}])
+        self.assertFalse(SECRETS.search(text(job["steps"])))
+        self.assertEqual([s.get("if") for s in job["steps"]], ["env.OTHER_SECRET_VISIBLE == 'true'"])
 
     def test_the_only_action_is_checkout_without_credentials(self):
         for step in self.jobs["no-secrets"]["steps"]:
