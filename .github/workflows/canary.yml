@@ -33,8 +33,9 @@ jobs:
   # The no-secrets check from secrets.yml, which explains it: fails if any
   # secret other than `github_token` is visible, so no canary job starts while
   # one is. A copy, not a call: a called workflow sees only the secrets its
-  # caller passes. A different job name, so it can't stand in for the required
-  # no-secrets check. scripts/notify.py posts a warning when it doesn't pass.
+  # caller passes, so it would need `secrets: inherit`, which forwards every
+  # secret on purpose. A different job name, so it can't stand in for the
+  # required no-secrets check. scripts/notify.py posts a warning when it doesn't pass.
   secrets-gate:
     runs-on: ubuntu-latest
     timeout-minutes: 5

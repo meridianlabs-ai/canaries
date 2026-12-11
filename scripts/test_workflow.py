@@ -31,6 +31,9 @@ WORKFLOWS = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, 
 SECRETS = re.compile(r"(?<![\w.-])secrets(?![\w-])")
 # Expressions are case-insensitive and allow spaces inside the call.
 TOJSON_SECRETS = re.compile(r"tojson\s*\(\s*secrets\s*\)", re.IGNORECASE)
+# A status function in a job's `if:` replaces the default success() check, so
+# the job could run after a job it needs failed.
+STATUS_FUNCTION = re.compile(r"\b(always|success|failure|cancelled)\s*\(", re.IGNORECASE)
 
 # The one form of the check, in both secrets.yml and canary.yml. Only `true` or
 # `false` leaves the expression; no step names a secret.
@@ -151,6 +154,9 @@ class CanaryWorkflow(unittest.TestCase):
         assert_the_no_secrets_check(self, self.jobs["secrets-gate"])
         self.assertIn(self.jobs["plan"]["needs"], ("secrets-gate", ["secrets-gate"]))
         self.assertIn("plan", self.jobs["canary"]["needs"])
+        for name in ("plan", "canary"):
+            with self.subTest(job=name):
+                self.assertFalse(STATUS_FUNCTION.search(str(self.jobs[name].get("if", ""))))
 
     def test_the_default_token_is_read_only(self):
         self.assertEqual(self.workflow["permissions"], {"contents": "read"})
