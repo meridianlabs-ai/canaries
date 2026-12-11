@@ -30,9 +30,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The check from secrets.yml, which explains it: fails if any secret other
+  # than `github_token` is visible, so no canary job starts while one is. A
+  # copy, not a call: a called workflow sees only the secrets its caller passes.
+  no-secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    env:
+      OTHER_SECRET_VISIBLE: ${{ join(secrets.*, '') != secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Fail when a secret other than github_token is visible
+        if: env.OTHER_SECRET_VISIBLE == 'true'
+        run: |
+          echo "::error::A secret other than github_token is visible to canaries. Remove canaries from its repository access."
+          exit 1
+
   # Runs only this repository's code. Reads earlier runs' job results (not logs)
   # to re-check red nightly canaries on the 2-hour schedule; no secrets.
   plan:
+    needs: no-secrets
     if: ${{ !inputs.test_slack && !inputs.repost_run }}
     runs-on: ubuntu-latest
     permissions:
