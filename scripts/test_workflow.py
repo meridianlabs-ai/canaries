@@ -39,6 +39,10 @@ STATUS_FUNCTION = re.compile(r"\b(always|success|failure|cancelled)\s*\(", re.IG
 # `false` leaves the expression; no step names a secret.
 NO_SECRETS_ENV = {"OTHER_SECRET_VISIBLE": "${{ join(secrets.*, '') != secrets.GITHUB_TOKEN }}"}
 NO_SECRETS_STEP_IF = "env.OTHER_SECRET_VISIBLE == 'true'"
+# What canary.yml's copy adds: permissions on the job (top level in
+# secrets.yml), the skip on Slack-only dispatches, and the attempt it ran in.
+CANARY_GATE_ONLY = ("permissions", "if", "outputs")
+SLACK_ONLY_SKIP = "${{ !inputs.test_slack && !inputs.repost_run }}"
 
 # The canary job installs through these shared actions; setup-uv is the only
 # step that reaches the Actions cache, so every call must set actions-cache none.
@@ -151,12 +155,31 @@ class CanaryWorkflow(unittest.TestCase):
 
     def test_no_canary_job_starts_unless_the_secrets_check_passes(self):
         # The canary jobs need plan, so they wait on it too.
-        assert_the_no_secrets_check(self, self.jobs["secrets-gate"])
+        assert_the_no_secrets_check(self, {k: v for k, v in self.jobs["secrets-gate"].items() if k not in ("if", "outputs")})
         self.assertIn(self.jobs["plan"]["needs"], ("secrets-gate", ["secrets-gate"]))
         self.assertIn("plan", self.jobs["canary"]["needs"])
         for name in ("plan", "canary"):
             with self.subTest(job=name):
                 self.assertFalse(STATUS_FUNCTION.search(str(self.jobs[name].get("if", ""))))
+
+    def test_only_a_slack_only_dispatch_skips_the_secrets_check(self):
+        # Skipping it skips planning and every canary through `needs`.
+        self.assertEqual(self.jobs["secrets-gate"]["if"], SLACK_ONLY_SKIP)
+        self.assertNotIn("if", self.jobs["plan"])
+
+    def test_a_canary_job_fails_before_any_install_unless_the_check_ran_in_its_attempt(self):
+        # A re-run of failed or single jobs keeps the earlier attempt's
+        # secrets-gate and plan results; the canary job must notice.
+        self.assertEqual(self.jobs["secrets-gate"]["outputs"], {"run-attempt": "${{ github.run_attempt }}"})
+        self.assertIn("secrets-gate", self.jobs["canary"]["needs"])
+        first = self.jobs["canary"]["steps"][0]
+        self.assertEqual(first["if"], "${{ needs.secrets-gate.outputs.run-attempt != github.run_attempt }}")
+        self.assertNotIn("uses", first)
+        self.assertNotIn("continue-on-error", first)
+        self.assertIn("new workflow run", first["run"])
+        self.assertTrue(first["run"].rstrip().endswith("exit 1"))
+        # The tested checkout isn't there yet, so not the job's default directory.
+        self.assertEqual(first["working-directory"], "${{ github.workspace }}")
 
     def test_the_default_token_is_read_only(self):
         self.assertEqual(self.workflow["permissions"], {"contents": "read"})
@@ -315,7 +338,7 @@ class SecretsWorkflow(unittest.TestCase):
         assert_the_no_secrets_check(self, self.jobs["no-secrets"])
 
     def test_it_is_the_same_check_as_in_the_canary_workflow(self):
-        self.assertEqual(self.jobs["no-secrets"], {k: v for k, v in load("canary.yml")["jobs"]["secrets-gate"].items() if k != "permissions"})
+        self.assertEqual(self.jobs["no-secrets"], {k: v for k, v in load("canary.yml")["jobs"]["secrets-gate"].items() if k not in CANARY_GATE_ONLY})
 
     def test_it_runs_on_every_schedule_push_and_pull_request(self):
         self.assertIn("schedule", self.on)

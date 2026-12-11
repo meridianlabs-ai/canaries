@@ -976,8 +976,8 @@ class Main(unittest.TestCase):
         self.assertEqual(table_rows(posts[0][1]["blocks"]), [[("ai", "https://github.com/o/r/actions/runs/100/job/3")], ["large_green_circle"]])
 
     def test_a_secrets_check_that_does_not_pass_posts_one_plain_message(self):
-        # A failed check skips planning and every canary; a skipped check says the same.
-        for conclusion in ("failure", "skipped"):
+        # A failed check skips planning and every canary.
+        for conclusion in ("failure", "cancelled"):
             with self.subTest(conclusion=conclusion):
                 runs = {
                     100: [job("secrets-gate", conclusion, id=1, run_id=100), job("plan", "skipped", id=2, run_id=100), job("matrix.name", "skipped", id=3, run_id=100)],
@@ -988,6 +988,15 @@ class Main(unittest.TestCase):
                 text = posts[0][1]["text"]
                 self.assertIn("The canary secrets check didn't pass, so no canaries ran.", text)
                 self.assertIn("https://github.com/o/r/actions/runs/100/job/1", text)
+
+    def test_repost_of_a_slack_only_dispatch_posts_nothing(self):
+        # A test_slack or repost_run dispatch skips the check on purpose.
+        runs = {
+            100: [job("notify", None, id=9, run_id=100)],
+            99: [job("secrets-gate", "skipped", id=1, run_id=99), job("plan", "skipped", id=2, run_id=99), job("notify", "success", id=3, run_id=99)],
+            98: [job("secrets-gate", "success", id=4, run_id=98), job("plan", "success", id=5, run_id=98), job("inspect_ai", "success", id=6, run_id=98)],
+        }
+        self.assertEqual(self.run_main(runs, {**self.BOT, "REPOST_RUN": "99"}), [])
 
     def test_planning_failure_posts_one_plain_message(self):
         runs = {

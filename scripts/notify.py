@@ -738,9 +738,12 @@ def main():
     run = github.get(f"actions/runs/{run_id}")
     jobs = github.jobs(run_id)
     # A secrets check or planning failure isn't a canary's state; it says so on
-    # every run it happens. The check runs before planning, so a failed or
-    # skipped check also skips planning and every canary.
+    # every run it happens. The check runs before planning, so a failed check
+    # also skips planning and every canary. Only a Slack-only dispatch skips it.
     gate = next((j for j in jobs if j["name"] == GATE_JOB), None)
+    if gate and gate["conclusion"] == "skipped":
+        print(f"Run {run_id} only posted to Slack; it ran no canaries.")
+        return
     if gate and gate["conclusion"] != "success":
         print("The secrets check didn't pass.")
         slack.post(gate_failed_text(job_url(server, repo, gate)))
