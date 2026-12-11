@@ -176,7 +176,7 @@ class CanaryWorkflow(unittest.TestCase):
         self.assertEqual(first["if"], "${{ needs.secrets-gate.outputs.run-attempt != github.run_attempt }}")
         self.assertNotIn("uses", first)
         self.assertNotIn("continue-on-error", first)
-        self.assertIn("new workflow run", first["run"])
+        self.assertIn("Re-run all jobs", first["run"])
         self.assertTrue(first["run"].rstrip().endswith("exit 1"))
         # The tested checkout isn't there yet, so not the job's default directory.
         self.assertEqual(first["working-directory"], "${{ github.workspace }}")

@@ -32,7 +32,8 @@ concurrency:
 jobs:
   # The no-secrets check from secrets.yml, which explains it: fails if any
   # secret other than `github_token` is visible, so no canary job starts while
-  # one is. A copy, not a call: a called workflow sees only the secrets its
+  # one is (a refused re-run, below, starts the job but stops before checkout).
+  # A copy, not a call: a called workflow sees only the secrets its
   # caller passes, so it would need `secrets: inherit`, which forwards every
   # secret on purpose. A different job name, so it can't stand in for the
   # required no-secrets check. scripts/notify.py posts a warning when it doesn't pass.
@@ -125,7 +126,7 @@ jobs:
         if: ${{ needs.secrets-gate.outputs.run-attempt != github.run_attempt }}
         working-directory: ${{ github.workspace }}
         run: |
-          echo "::error::secrets-gate ran in an earlier attempt of this run, so it did not check what is visible now. Start a new workflow run instead of re-running jobs."
+          echo "::error::secrets-gate ran in an earlier attempt of this run, so it did not check what is visible now. Use Re-run all jobs (or start a new run), not Re-run failed jobs or a single job."
           exit 1
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
