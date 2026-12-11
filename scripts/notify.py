@@ -31,6 +31,12 @@ as turned red and none as recovered. If it cannot read a red canary's last
 record, its failures show as changed. If it cannot read the latest table's
 ts, it posts a new table.
 
+A re-run of only some jobs keeps the earlier attempt's secrets-gate, so each
+canary job it re-runs fails its first step, the attempt check, before
+checkout. Such a refused job ran no test, so wherever notify and the planner
+read a run's jobs, the same job's result in the attempt before stands in for
+it, the result that the re-run did not replace.
+
 With CANARY_SLACK_BOT_TOKEN and CANARY_SLACK_CHANNEL_ID, the table is a
 Block Kit table, and each canary that turned red or whose failures changed
 gets a threaded reply with, for each failing part, the failed tests and the
@@ -61,6 +67,9 @@ GREEN = {"success"}
 PLAN_JOB = "plan"
 GATE_JOB = "secrets-gate"
 NOT_CANARIES = {GATE_JOB, PLAN_JOB, "notify"}  # jobs in the workflow that aren't canaries
+# The canary job's first step, as canary.yml names it: it fails a re-run of
+# only some jobs, which kept an earlier attempt's secrets-gate.
+ATTEMPT_CHECK = "Fail unless secrets-gate ran in this attempt"
 HISTORY_PAGE = 100
 HISTORY_LIMIT = 400  # earlier scheduled runs searched for a canary's last result (about a month)
 
@@ -115,6 +124,13 @@ def state(conclusion):
     if conclusion in GREEN:
         return "green"
     return None
+
+
+def refused(job):
+    """Whether the attempt check stopped the job before checkout: it ran no test."""
+    return job.get("run_attempt", 1) > 1 and any(
+        step["name"] == ATTEMPT_CHECK and step["conclusion"] == "failure" for step in job.get("steps") or []
+    )
 
 
 def previous_job(name, history, want=("red", "green")):
@@ -566,17 +582,26 @@ class GitHub:
     def get(self, path):
         return json.loads(request(f"{self.api}/repos/{self.repo}/{path}", headers=self.headers()))
 
-    def jobs(self, run_id):
-        if run_id not in self._jobs:
+    def jobs(self, run_id, attempt=None):
+        """The jobs of a run's latest attempt, or of `attempt`. A refused job
+        ran no test, so its result is the same job's in the attempt before,
+        and it is left out when that attempt has no such job."""
+        if (run_id, attempt) not in self._jobs:
+            run = f"actions/runs/{run_id}" + (f"/attempts/{attempt}" if attempt else "")
             jobs, page = [], 1
             while True:
-                data = self.get(f"actions/runs/{run_id}/jobs?per_page=100&page={page}")
+                data = self.get(f"{run}/jobs?per_page=100&page={page}")
                 jobs += data["jobs"]
                 if len(jobs) >= data["total_count"] or not data["jobs"]:
                     break
                 page += 1
-            self._jobs[run_id] = jobs
-        return self._jobs[run_id]
+            self._jobs[(run_id, attempt)] = [found for job in jobs if (found := self._result(run_id, job))]
+        return self._jobs[(run_id, attempt)]
+
+    def _result(self, run_id, job):
+        if not refused(job):
+            return job
+        return next((j for j in self.jobs(run_id, job["run_attempt"] - 1) if j["name"] == job["name"]), None)
 
     def _fetch_earlier(self, run, per_page=HISTORY_PAGE):
         """Adds the next page of scheduled runs created before the oldest seen so far.

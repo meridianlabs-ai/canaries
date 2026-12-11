@@ -27,6 +27,8 @@ import shutil
 import subprocess
 import unittest
 
+import notify
+
 WORKFLOWS = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, ".github", "workflows")
 SECRETS = re.compile(r"(?<![\w.-])secrets(?![\w-])")
 # Expressions are case-insensitive and allow spaces inside the call.
@@ -173,6 +175,8 @@ class CanaryWorkflow(unittest.TestCase):
         self.assertEqual(self.jobs["secrets-gate"]["outputs"], {"run-attempt": "${{ github.run_attempt }}"})
         self.assertIn("secrets-gate", self.jobs["canary"]["needs"])
         first = self.jobs["canary"]["steps"][0]
+        # notify.py and plan.py find the jobs this step refused by its name.
+        self.assertEqual(first["name"], notify.ATTEMPT_CHECK)
         self.assertEqual(first["if"], "${{ needs.secrets-gate.outputs.run-attempt != github.run_attempt }}")
         self.assertNotIn("uses", first)
         self.assertNotIn("continue-on-error", first)

@@ -26,6 +26,11 @@ def job(name, conclusion, id=1, run_id=10, steps=None):
     return {"name": name, "conclusion": conclusion, "id": id, "run_id": run_id, "steps": steps or []}
 
 
+def refused(name, id, run_id, attempt=2):
+    """A canary job of a partial re-run that the attempt check stopped before checkout."""
+    return job(name, "failure", id=id, run_id=run_id, steps=[step(notify.ATTEMPT_CHECK, "failure", "00:00", "00:01", 1)]) | {"run_attempt": attempt}
+
+
 def step(name, conclusion, start, end, number):
     return {"name": name, "number": number, "conclusion": conclusion, "started_at": f"2026-10-23T02:{start}Z", "completed_at": f"2026-10-23T02:{end}Z"}
 
@@ -691,8 +696,9 @@ def created(n):
 class FakeServices:
     """Answers notify.request() for the GitHub and Slack calls main() makes."""
 
-    def __init__(self, runs):
+    def __init__(self, runs, attempts=None):
         self.runs = runs  # {run_id: [jobs]}, current run first, then older runs
+        self.attempts = attempts or {}  # {(run_id, attempt): [jobs]}, earlier attempts of a run
         self.created = {run_id: created(n) for n, run_id in enumerate(runs)}
         self.logs = {}
         self.posts = []
@@ -709,7 +715,8 @@ class FakeServices:
         parts = urlsplit(url)
         path, query = parts.path.split("/repos/o/r/", 1)[1], parse_qs(parts.query)
         if path.startswith("actions/runs/") and path.endswith("/jobs"):
-            jobs = self.runs[int(path.split("/")[2])]
+            run = path.split("/")
+            jobs = self.attempts[(int(run[2]), int(run[4]))] if run[3] == "attempts" else self.runs[int(run[2])]
             return json.dumps({"total_count": len(jobs), "jobs": jobs})
         if path.startswith("actions/runs/"):
             return json.dumps({"id": 100, "workflow_id": 7, "created_at": self.created[100]})
@@ -758,8 +765,8 @@ class Main(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def run_main(self, runs, env, logs=None, raise_on=None):
-        fake = FakeServices(runs)
+    def run_main(self, runs, env, logs=None, raise_on=None, attempts=None):
+        fake = FakeServices(runs, attempts)
         fake.logs = logs or {}
         fake.raise_on = raise_on
         out = io.StringIO()
@@ -961,6 +968,41 @@ class Main(unittest.TestCase):
         self.assertEqual(table["text"], "Canaries: 1 red, 1 green. Turned red: inspect_ai.")
         self.assertIn("actions/runs/99/job/6", reply["text"])
         self.assertIn("tests/t.py::test_x", reply["text"])
+
+    def test_a_refused_rerun_keeps_each_parts_result_from_the_attempt_before(self):
+        """Re-run failed jobs (or one job) keeps the first attempt's
+        secrets-gate, so each re-run job fails the attempt check before
+        checkout. It ran no test: the attempt before keeps its result."""
+        self.names = ["a", "p"]
+        runs = {
+            100: [refused("a", 11, 100), refused("p (x)", 12, 100), job("p (y)", "success", id=3, run_id=100)],
+            99: [job("a", "success", id=21, run_id=99), job("p (x)", "failure", id=22, run_id=99), job("p (y)", "success", id=23, run_id=99), notified(99, red_record("p", ("x", notify.NO_TEST_IDS)), {}, 24)],
+        }
+        attempts = {(100, 1): [job("a", "success", id=1, run_id=100), job("p (x)", "failure", id=2, run_id=100), job("p (y)", "success", id=3, run_id=100)]}
+        logs = {24: red_record("p", ("x", notify.NO_TEST_IDS))}
+        posts = self.run_main(runs, {**self.BOT, **self.NIGHTLY}, logs, attempts=attempts)
+        self.assertEqual(texts(posts), ["Canaries: 1 red, 1 green."])  # no turned red, so no reply
+        self.assertEqual(
+            table_rows(posts[0][1]["blocks"]),
+            [[("a", "https://github.com/o/r/actions/runs/100/job/1"), ("p", "https://github.com/o/r/actions/runs/100")], ["large_green_circle", "red_circle"]],
+        )
+        self.assertEqual(self.records()["a"].state, "green")
+        # Without a job of its name in the attempt before, a refused job is no result:
+        # `a` shows its last result, and `p` is its part that ran.
+        posts = self.run_main(runs, {**self.BOT, **self.NIGHTLY}, logs, attempts={(100, 1): [job("p (y)", "success", id=3, run_id=100)]})
+        self.assertEqual(texts(posts), ["Canaries: 0 red, 2 green. Recovered: p."])
+
+    def test_repost_of_a_refused_rerun_shows_the_attempt_before(self):
+        runs = {
+            100: [job("notify", None, id=9, run_id=100)],
+            99: [refused("a", 11, 99, attempt=3), job("b", "failure", id=2, run_id=99)],
+        }
+        # The second attempt was refused too; the first ran the test.
+        attempts = {(99, 2): [refused("a", 6, 99), job("b", "failure", id=2, run_id=99)], (99, 1): [job("a", "success", id=1, run_id=99), job("b", "failure", id=2, run_id=99)]}
+        posts = self.run_main(runs, {**self.BOT, "REPOST_RUN": "99"}, attempts=attempts)
+        self.assertEqual(texts(posts)[0], "Canaries: 1 red, 1 green. Turned red: b.")
+        self.assertEqual(len(posts), 2)  # the table and b's reply
+        self.assertTrue(posts[1][1]["text"].startswith("Canary `b` turned red."))
 
     def test_repost_rejects_anything_but_a_run_id(self):
         posts = self.run_main({100: []}, {**self.WEBHOOK, "REPOST_RUN": "99; rm -rf /"})
@@ -1394,10 +1436,10 @@ class Recheck(unittest.TestCase):
         entry = {"name": name, "repo": f"o/{name}", "ref": "main", "cadence": cadence, "test": "pytest"}
         return entry | ({"variants": [{"label": label} for label in variants]} if variants else {})
 
-    def planned(self, entries, runs, schedule=TWO_HOURS, **env):
+    def planned(self, entries, runs, schedule=TWO_HOURS, attempts=None, **env):
         """Job names the planner chooses with `runs` as the history, the
         planner's stderr, and the API paths it requested."""
-        with fake_api(FakeServices(runs)) as (api, paths):
+        with fake_api(FakeServices(runs, attempts)) as (api, paths):
             env = {"SCHEDULE": schedule, "GITHUB_API_URL": api, "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "100", "GH_TOKEN": "t"} | env
             result = self.run_plan(entries, **env)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1435,6 +1477,19 @@ class Recheck(unittest.TestCase):
         self.assertEqual(names, ["parts (x)", "parts (y)"])
         runs = {100: [], 99: [job("parts (x)", "success", run_id=99), job("parts (y)", "skipped", run_id=99)]}
         self.assertEqual(self.planned([self.entry("parts", "nightly", ["x", "y"])], runs)[0], [])
+
+    def test_a_refused_rerun_is_not_a_red_result(self):
+        """A job the attempt check refused ran no test; the attempt before decides."""
+        entries = [self.entry("n", "nightly")]
+        runs = {100: [], 99: [refused("n", 1, 99)], 98: [job("n", "failure", run_id=98)]}
+        cases = [
+            ([job("n", "success", id=2, run_id=99)], []),
+            ([job("n", "failure", id=2, run_id=99)], ["n"]),
+            ([], ["n"]),  # no such job in the attempt before: run 98's result
+        ]
+        for attempt_1, expected in cases:
+            with self.subTest(attempt_1=attempt_1):
+                self.assertEqual(self.planned(entries, runs, attempts={(99, 1): attempt_1})[0], expected)
 
     def test_other_selections_are_unchanged_and_read_nothing(self):
         cases = [
