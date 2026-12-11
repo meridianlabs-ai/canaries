@@ -6,13 +6,14 @@ Slack secrets are used only by the notify job, through the `slack` environment
 (restricted to main in the repository settings), and that job runs only this
 repository's own code. These tests fail if a workflow change breaks any of it.
 
-A repository's token cannot list organization secrets. Instead a `no-secrets`
-job compares the `secrets` context's values inside one expression, in
-`secrets.yml` each day, on pushes to `main` and on pull requests, and in
-`canary.yml` before planning, so no canary job starts while a secret other than
-`github_token` is visible. No workflow may contain `toJSON(secrets)`: GitHub
-holds any run of a workflow file that contains it. On Dependabot pull request runs, the context holds Dependabot
-secrets in place of Actions secrets. So those runs fail on any Dependabot secret
+A repository's token cannot list organization secrets. Instead one job compares
+the `secrets` context's values inside one expression: `no-secrets` in
+`secrets.yml` each day, on pushes to `main` and on pull requests, and
+`secrets-gate` in `canary.yml` before planning, so no canary job starts while a
+secret other than `github_token` is visible. No workflow may contain
+`toJSON(secrets)`: GitHub holds any run of a workflow file that contains it. On
+Dependabot pull request runs, the context holds Dependabot secrets in place of
+Actions secrets. So those runs fail on any Dependabot secret
 visible to this repository. Fork pull request runs get only `github_token`, so
 they prove nothing. Codespaces and Copilot agent organization secrets are not
 covered: they do not reach Actions runs.
@@ -76,10 +77,12 @@ def assert_the_no_secrets_check(test, job):
     test.assertNotIn("environment", job)
     test.assertNotIn("needs", job)
     test.assertNotIn("if", job)
+    test.assertNotIn("continue-on-error", job)
     test.assertFalse(SECRETS.search(text(job["steps"])))
     [step] = job["steps"]
     test.assertEqual(step["if"], NO_SECRETS_STEP_IF)
     test.assertNotIn("uses", step)
+    test.assertNotIn("continue-on-error", step)
     test.assertTrue(step["run"].rstrip().endswith("exit 1"))
     test.assertNotIn("self-hosted", str(job["runs-on"]))
 
@@ -141,19 +144,19 @@ class CanaryWorkflow(unittest.TestCase):
 
     def test_the_jobs_are_the_ones_these_rules_cover(self):
         # A new job must be classified here before it can run.
-        self.assertEqual(set(self.jobs), {"no-secrets", "plan", "canary", "notify"})
+        self.assertEqual(set(self.jobs), {"secrets-gate", "plan", "canary", "notify"})
 
     def test_no_canary_job_starts_unless_the_secrets_check_passes(self):
         # The canary jobs need plan, so they wait on it too.
-        assert_the_no_secrets_check(self, self.jobs["no-secrets"])
-        self.assertIn(self.jobs["plan"]["needs"], ("no-secrets", ["no-secrets"]))
+        assert_the_no_secrets_check(self, self.jobs["secrets-gate"])
+        self.assertIn(self.jobs["plan"]["needs"], ("secrets-gate", ["secrets-gate"]))
         self.assertIn("plan", self.jobs["canary"]["needs"])
 
     def test_the_default_token_is_read_only(self):
         self.assertEqual(self.workflow["permissions"], {"contents": "read"})
 
     def test_only_notify_uses_secrets(self):
-        # Besides the no-secrets check, which only compares them (above).
+        # Besides the secrets-gate check, which only compares them (above).
         self.assertFalse(SECRETS.search(text({k: v for k, v in self.workflow.items() if k != "jobs"})))
         for name in ("plan", "canary"):
             with self.subTest(job=name):
@@ -306,7 +309,7 @@ class SecretsWorkflow(unittest.TestCase):
         assert_the_no_secrets_check(self, self.jobs["no-secrets"])
 
     def test_it_is_the_same_check_as_in_the_canary_workflow(self):
-        self.assertEqual(self.jobs["no-secrets"], {k: v for k, v in load("canary.yml")["jobs"]["no-secrets"].items() if k != "permissions"})
+        self.assertEqual(self.jobs["no-secrets"], {k: v for k, v in load("canary.yml")["jobs"]["secrets-gate"].items() if k != "permissions"})
 
     def test_it_runs_on_every_schedule_push_and_pull_request(self):
         self.assertIn("schedule", self.on)

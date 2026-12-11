@@ -59,7 +59,8 @@ from collections import namedtuple
 RED = {"failure", "timed_out"}
 GREEN = {"success"}
 PLAN_JOB = "plan"
-NOT_CANARIES = {PLAN_JOB, "notify"}  # jobs in the workflow that aren't canaries
+GATE_JOB = "secrets-gate"
+NOT_CANARIES = {GATE_JOB, PLAN_JOB, "notify"}  # jobs in the workflow that aren't canaries
 HISTORY_PAGE = 100
 HISTORY_LIMIT = 400  # earlier scheduled runs searched for a canary's last result (about a month)
 
@@ -443,6 +444,10 @@ def reply_head(name, change, url, commit):
     return f"Canary {plain(name)} {change}.{tested} <{url}|Run log>"
 
 
+def gate_failed_text(job_url):
+    return f":warning: The canary secrets check didn't pass, so no canaries ran. A secret other than github_token may be visible to canaries. <{job_url}|Run log>"
+
+
 def planning_failed_text(job_url):
     return f":warning: Canary planning failed, so no canaries ran. <{job_url}|Run log>"
 
@@ -732,7 +737,14 @@ def main():
     github = GitHub(env["GITHUB_API_URL"], repo, env["GH_TOKEN"])
     run = github.get(f"actions/runs/{run_id}")
     jobs = github.jobs(run_id)
-    # A planning failure isn't a canary's state; it says so on every run it happens.
+    # A secrets check or planning failure isn't a canary's state; it says so on
+    # every run it happens. The check runs before planning, so a failed or
+    # skipped check also skips planning and every canary.
+    gate = next((j for j in jobs if j["name"] == GATE_JOB), None)
+    if gate and gate["conclusion"] != "success":
+        print("The secrets check didn't pass.")
+        slack.post(gate_failed_text(job_url(server, repo, gate)))
+        return
     plan = next((j for j in jobs if j["name"] == PLAN_JOB), None)
     if plan and state(plan["conclusion"]) == "red":
         print("Planning failed.")

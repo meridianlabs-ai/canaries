@@ -115,7 +115,7 @@ class Grouping(unittest.TestCase):
 
     def test_only_names_the_planner_generates_parse(self):
         """The review's Q1: the parser is as strict as the planner."""
-        for name in ("x ()", "a (b) (c)", "a (b (c))", "a (x)\n", "a\n", "a  (x)", "a(x)", "a (x y)", "a (x", " a", "plan", "notify", "plan (fake)", "notify (x)", "", "${{ matrix.name }}"):
+        for name in ("x ()", "a (b) (c)", "a (b (c))", "a (x)\n", "a\n", "a  (x)", "a(x)", "a (x y)", "a (x", " a", "plan", "notify", "secrets-gate", "plan (fake)", "notify (x)", "", "${{ matrix.name }}"):
             self.assertIsNone(notify.canary_and_part(name), name)
 
     def test_names_that_dont_parse_are_ignored(self):
@@ -525,7 +525,7 @@ class Planner(unittest.TestCase):
 
     def test_workflow_job_names_are_reserved(self):
         self.assertEqual(self.plan(["inspect_ai"]).returncode, 0)
-        for name in ("plan", "notify"):
+        for name in ("plan", "notify", "secrets-gate"):
             result = self.plan(["inspect_ai", name])
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("job names", result.stderr)
@@ -965,6 +965,29 @@ class Main(unittest.TestCase):
     def test_repost_rejects_anything_but_a_run_id(self):
         posts = self.run_main({100: []}, {**self.WEBHOOK, "REPOST_RUN": "99; rm -rf /"})
         self.assertEqual(posts, [])
+
+    def test_a_passing_secrets_check_is_not_a_canary(self):
+        self.names = ["inspect_ai"]
+        runs = {
+            100: [job("secrets-gate", "success", id=1, run_id=100), job("plan", "success", id=2, run_id=100), job("inspect_ai", "success", id=3, run_id=100)],
+        }
+        posts = self.run_main(runs, {**self.BOT, **self.NIGHTLY})
+        self.assertEqual(posts[0][1]["text"], "Canaries: 0 red, 1 green.")
+        self.assertEqual(table_rows(posts[0][1]["blocks"]), [[("ai", "https://github.com/o/r/actions/runs/100/job/3")], ["large_green_circle"]])
+
+    def test_a_secrets_check_that_does_not_pass_posts_one_plain_message(self):
+        # A failed check skips planning and every canary; a skipped check says the same.
+        for conclusion in ("failure", "skipped"):
+            with self.subTest(conclusion=conclusion):
+                runs = {
+                    100: [job("secrets-gate", conclusion, id=1, run_id=100), job("plan", "skipped", id=2, run_id=100), job("matrix.name", "skipped", id=3, run_id=100)],
+                    99: [job("secrets-gate", "success", id=4, run_id=99), job("plan", "success", id=5, run_id=99), job("inspect_ai", "success", id=6, run_id=99)],
+                }
+                posts = self.run_main(runs, self.WEBHOOK)
+                self.assertEqual(len(posts), 1)
+                text = posts[0][1]["text"]
+                self.assertIn("The canary secrets check didn't pass, so no canaries ran.", text)
+                self.assertIn("https://github.com/o/r/actions/runs/100/job/1", text)
 
     def test_planning_failure_posts_one_plain_message(self):
         runs = {
