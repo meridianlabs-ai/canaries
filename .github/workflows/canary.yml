@@ -36,7 +36,7 @@ jobs:
   # A copy, not a call: a called workflow sees only the secrets its
   # caller passes, so it would need `secrets: inherit`, which forwards every
   # secret on purpose. A different job name, so it can't stand in for the
-  # required no-secrets check. scripts/notify.py posts a warning when it doesn't pass.
+  # required no-secrets check. scripts/notify.py posts a warning when it fails or times out.
   # A Slack-only dispatch (test_slack or repost_run) runs no canary, so it skips
   # the check, and with it planning and every canary job. The canary jobs compare
   # run-attempt with their own, so a re-run of only some jobs, which keeps this
