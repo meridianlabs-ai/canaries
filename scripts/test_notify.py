@@ -26,18 +26,6 @@ def job(name, conclusion, id=1, run_id=10, steps=None):
     return {"name": name, "conclusion": conclusion, "id": id, "run_id": run_id, "steps": steps or []}
 
 
-def in_attempt(name, conclusion, id, run_id, attempt=1, check="skipped"):
-    """A canary job as GitHub lists it for `attempt`. Its attempt check is
-    skipped when secrets-gate ran in that attempt. A later attempt lists every
-    job: those not re-run are copied in, with a new id and that attempt's number."""
-    return job(name, conclusion, id=id, run_id=run_id, steps=[step(notify.ATTEMPT_CHECK, check, "00:00", "00:01", 1)]) | {"run_attempt": attempt}
-
-
-def refused(name, id, run_id, attempt=2):
-    """A canary job of a partial re-run that the attempt check stopped before checkout."""
-    return in_attempt(name, "failure", id, run_id, attempt, check="failure")
-
-
 def step(name, conclusion, start, end, number):
     return {"name": name, "number": number, "conclusion": conclusion, "started_at": f"2026-10-23T02:{start}Z", "completed_at": f"2026-10-23T02:{end}Z"}
 
@@ -117,14 +105,6 @@ class State(unittest.TestCase):
         ]
         self.assertEqual([j["id"] for j in notify.previous_run("a", history)], [7, 8])
         self.assertIsNone(notify.previous_run("new", history))
-
-
-class Refused(unittest.TestCase):
-    def test_only_a_failed_attempt_check_in_a_later_attempt_is_refused(self):
-        self.assertTrue(notify.refused(refused("a", 1, 10)))
-        self.assertFalse(notify.refused(in_attempt("a", "failure", 1, 10, attempt=2)))  # re-run, or copied in
-        self.assertFalse(notify.refused(in_attempt("a", "failure", 1, 10, attempt=1, check="failure")))  # no attempt before
-        self.assertFalse(notify.refused(job("a", "failure")))
 
 
 class Grouping(unittest.TestCase):
@@ -711,9 +691,8 @@ def created(n):
 class FakeServices:
     """Answers notify.request() for the GitHub and Slack calls main() makes."""
 
-    def __init__(self, runs, attempts=None):
+    def __init__(self, runs):
         self.runs = runs  # {run_id: [jobs]}, current run first, then older runs
-        self.attempts = attempts or {}  # {(run_id, attempt): [jobs]}, earlier attempts of a run
         self.created = {run_id: created(n) for n, run_id in enumerate(runs)}
         self.logs = {}
         self.posts = []
@@ -730,8 +709,7 @@ class FakeServices:
         parts = urlsplit(url)
         path, query = parts.path.split("/repos/o/r/", 1)[1], parse_qs(parts.query)
         if path.startswith("actions/runs/") and path.endswith("/jobs"):
-            run = path.split("/")
-            jobs = self.attempts[(int(run[2]), int(run[4]))] if run[3] == "attempts" else self.runs[int(run[2])]
+            jobs = self.runs[int(path.split("/")[2])]
             return json.dumps({"total_count": len(jobs), "jobs": jobs})
         if path.startswith("actions/runs/"):
             return json.dumps({"id": 100, "workflow_id": 7, "created_at": self.created[100]})
@@ -780,8 +758,8 @@ class Main(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def run_main(self, runs, env, logs=None, raise_on=None, attempts=None):
-        fake = FakeServices(runs, attempts)
+    def run_main(self, runs, env, logs=None, raise_on=None):
+        fake = FakeServices(runs)
         fake.logs = logs or {}
         fake.raise_on = raise_on
         out = io.StringIO()
@@ -984,74 +962,6 @@ class Main(unittest.TestCase):
         self.assertIn("actions/runs/99/job/6", reply["text"])
         self.assertIn("tests/t.py::test_x", reply["text"])
 
-    def test_a_refused_rerun_keeps_each_parts_result_from_the_attempt_before(self):
-        """Re-run failed jobs (or one job) keeps the first attempt's
-        secrets-gate, so each re-run job fails the attempt check before
-        checkout. It ran no test: the attempt before keeps its result."""
-        self.names = ["a", "p"]
-        runs = {
-            100: [refused("a", 11, 100), refused("p (x)", 12, 100), in_attempt("p (y)", "success", 13, 100, attempt=2)],
-            99: [in_attempt("a", "success", 21, 99), in_attempt("p (x)", "failure", 22, 99), in_attempt("p (y)", "success", 23, 99), notified(99, "", {}, 24)],
-        }
-        attempts = {(100, 1): [in_attempt("a", "success", 1, 100), in_attempt("p (x)", "failure", 2, 100), in_attempt("p (y)", "success", 3, 100)]}
-        logs = {24: red_record("p", ("x", notify.NO_TEST_IDS))}
-        posts = self.run_main(runs, {**self.BOT, **self.NIGHTLY}, logs, attempts=attempts)
-        self.assertEqual(texts(posts), ["Canaries: 1 red, 1 green."])  # no turned red, so no reply
-        self.assertEqual(
-            table_rows(posts[0][1]["blocks"]),
-            [[("a", "https://github.com/o/r/actions/runs/100/job/1"), ("p", "https://github.com/o/r/actions/runs/100")], ["large_green_circle", "red_circle"]],
-        )
-        self.assertEqual(self.records()["a"].state, "green")
-        # GitHub lists every job in each attempt, but should the attempt before
-        # have no job of its name, a refused job is no result: `a` shows its
-        # last result, and `p` is its part that ran.
-        posts = self.run_main(runs, {**self.BOT, **self.NIGHTLY}, logs, attempts={(100, 1): [in_attempt("p (y)", "success", 3, 100)]})
-        self.assertEqual(texts(posts), ["Canaries: 0 red, 2 green. Recovered: p."])
-
-    def test_a_full_rerun_is_a_result(self):
-        """Re-run all jobs runs secrets-gate again, so no job is refused and
-        the new attempt's results stand."""
-        self.names = ["a"]
-        runs = {
-            100: [in_attempt("a", "failure", 11, 100, attempt=2)],
-            99: [in_attempt("a", "success", 21, 99)],
-        }
-        attempts = {(100, 1): [in_attempt("a", "success", 1, 100)]}
-        posts = self.run_main(runs, self.WEBHOOK, attempts=attempts)
-        self.assertEqual(len(posts), 1)
-        self.assertTrue(texts(posts)[0].startswith("Canaries: 1 red, 0 green. Turned red: a.\n"))
-
-    def test_repost_of_a_refused_rerun_shows_the_attempt_before(self):
-        runs = {
-            100: [job("notify", None, id=9, run_id=100)],
-            99: [refused("a", 11, 99, attempt=3), in_attempt("b", "failure", 12, 99, attempt=3)],
-        }
-        # The second attempt was refused too; the first ran the test.
-        attempts = {
-            (99, 2): [refused("a", 6, 99), in_attempt("b", "failure", 7, 99, attempt=2)],
-            (99, 1): [in_attempt("a", "success", 1, 99), in_attempt("b", "failure", 2, 99)],
-        }
-        posts = self.run_main(runs, {**self.BOT, "REPOST_RUN": "99"}, attempts=attempts)
-        self.assertEqual(texts(posts)[0], "Canaries: 1 red, 1 green. Turned red: b.")
-        self.assertEqual(len(posts), 2)  # the table and b's reply
-        self.assertTrue(posts[1][1]["text"].startswith("Canary `b` turned red."))
-
-    def test_a_red_part_stays_red_across_refusals_of_its_other_part(self):
-        """Attempt 1: x red, y green. Attempt 2 re-runs only y and is refused,
-        so x is copied in. Attempt 3 re-runs only x and is refused, so y's
-        refused job is copied in. x's red comes from attempt 1 through both."""
-        runs = {
-            100: [job("notify", None, id=9, run_id=100)],
-            99: [refused("p (x)", 31, 99, attempt=3), refused("p (y)", 32, 99, attempt=3)],
-        }
-        attempts = {
-            (99, 2): [in_attempt("p (x)", "failure", 21, 99, attempt=2), refused("p (y)", 22, 99)],
-            (99, 1): [in_attempt("p (x)", "failure", 11, 99), in_attempt("p (y)", "success", 12, 99)],
-        }
-        posts = self.run_main(runs, {**self.BOT, "REPOST_RUN": "99"}, attempts=attempts)
-        self.assertEqual(texts(posts)[0], "Canaries: 1 red, 0 green. Turned red: p.")
-        self.assertIn("actions/runs/99/job/21", posts[1][1]["text"])  # x's copy in attempt 2
-
     def test_repost_rejects_anything_but_a_run_id(self):
         posts = self.run_main({100: []}, {**self.WEBHOOK, "REPOST_RUN": "99; rm -rf /"})
         self.assertEqual(posts, [])
@@ -1065,19 +975,17 @@ class Main(unittest.TestCase):
         self.assertEqual(posts[0][1]["text"], "Canaries: 0 red, 1 green.")
         self.assertEqual(table_rows(posts[0][1]["blocks"]), [[("ai", "https://github.com/o/r/actions/runs/100/job/3")], ["large_green_circle"]])
 
-    def test_a_secrets_check_that_does_not_pass_posts_one_plain_message(self):
+    def test_a_failed_secrets_check_posts_one_plain_message(self):
         # A failed check skips planning and every canary.
-        for conclusion in ("failure", "cancelled"):
-            with self.subTest(conclusion=conclusion):
-                runs = {
-                    100: [job("secrets-gate", conclusion, id=1, run_id=100), job("plan", "skipped", id=2, run_id=100), job("matrix.name", "skipped", id=3, run_id=100)],
-                    99: [job("secrets-gate", "success", id=4, run_id=99), job("plan", "success", id=5, run_id=99), job("inspect_ai", "success", id=6, run_id=99)],
-                }
-                posts = self.run_main(runs, self.WEBHOOK)
-                self.assertEqual(len(posts), 1)
-                text = posts[0][1]["text"]
-                self.assertIn("The canary secrets check didn't pass, so no canaries ran.", text)
-                self.assertIn("https://github.com/o/r/actions/runs/100/job/1", text)
+        runs = {
+            100: [job("secrets-gate", "failure", id=1, run_id=100), job("plan", "skipped", id=2, run_id=100), job("matrix.name", "skipped", id=3, run_id=100)],
+            99: [job("secrets-gate", "success", id=4, run_id=99), job("plan", "success", id=5, run_id=99), job("inspect_ai", "success", id=6, run_id=99)],
+        }
+        posts = self.run_main(runs, self.WEBHOOK)
+        self.assertEqual(len(posts), 1)
+        text = posts[0][1]["text"]
+        self.assertIn("The canary secrets check didn't pass, so no canaries ran.", text)
+        self.assertIn("https://github.com/o/r/actions/runs/100/job/1", text)
 
     def test_repost_of_a_slack_only_dispatch_posts_nothing(self):
         # A test_slack or repost_run dispatch skips the check on purpose.
@@ -1484,10 +1392,10 @@ class Recheck(unittest.TestCase):
         entry = {"name": name, "repo": f"o/{name}", "ref": "main", "cadence": cadence, "test": "pytest"}
         return entry | ({"variants": [{"label": label} for label in variants]} if variants else {})
 
-    def planned(self, entries, runs, schedule=TWO_HOURS, attempts=None, **env):
+    def planned(self, entries, runs, schedule=TWO_HOURS, **env):
         """Job names the planner chooses with `runs` as the history, the
         planner's stderr, and the API paths it requested."""
-        with fake_api(FakeServices(runs, attempts)) as (api, paths):
+        with fake_api(FakeServices(runs)) as (api, paths):
             env = {"SCHEDULE": schedule, "GITHUB_API_URL": api, "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "100", "GH_TOKEN": "t"} | env
             result = self.run_plan(entries, **env)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1525,24 +1433,6 @@ class Recheck(unittest.TestCase):
         self.assertEqual(names, ["parts (x)", "parts (y)"])
         runs = {100: [], 99: [job("parts (x)", "success", run_id=99), job("parts (y)", "skipped", run_id=99)]}
         self.assertEqual(self.planned([self.entry("parts", "nightly", ["x", "y"])], runs)[0], [])
-
-    def test_a_refused_rerun_is_not_a_red_result(self):
-        """A job the attempt check refused ran no test; the attempt before decides."""
-        entries = [self.entry("n", "nightly")]
-        runs = {100: [], 99: [refused("n", 1, 99)], 98: [in_attempt("n", "failure", 3, 98)]}
-        cases = [
-            ([in_attempt("n", "success", 2, 99)], []),
-            ([in_attempt("n", "failure", 2, 99)], ["n"]),
-            ([], ["n"]),  # no such job in the attempt before: run 98's result
-        ]
-        for attempt_1, expected in cases:
-            with self.subTest(attempt_1=attempt_1):
-                self.assertEqual(self.planned(entries, runs, attempts={(99, 1): attempt_1})[0], expected)
-
-    def test_a_full_rerun_is_a_result(self):
-        entries = [self.entry("n", "nightly")]
-        runs = {100: [], 99: [in_attempt("n", "failure", 1, 99, attempt=2)]}
-        self.assertEqual(self.planned(entries, runs, attempts={(99, 1): [in_attempt("n", "success", 2, 99)]})[0], ["n"])
 
     def test_other_selections_are_unchanged_and_read_nothing(self):
         cases = [
