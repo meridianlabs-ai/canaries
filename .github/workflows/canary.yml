@@ -30,10 +30,37 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The no-secrets check from secrets.yml, which explains it: fails if any
+  # secret other than `github_token` is visible, so no canary job starts while
+  # one is (a refused re-run, below, starts the job but stops before checkout).
+  # A copy, not a call: a called workflow sees only the secrets its
+  # caller passes, so it would need `secrets: inherit`, which forwards every
+  # secret on purpose. A different job name, so it can't stand in for the
+  # required no-secrets check. scripts/notify.py posts a warning when it fails or times out.
+  # A Slack-only dispatch (test_slack or repost_run) runs no canary, so it skips
+  # the check, and with it planning and every canary job. The canary jobs compare
+  # run-attempt with their own, so a re-run of only some jobs, which keeps this
+  # job's earlier result, can't install anything without a fresh check.
+  secrets-gate:
+    if: ${{ !inputs.test_slack && !inputs.repost_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      run-attempt: ${{ github.run_attempt }}
+    env:
+      OTHER_SECRET_VISIBLE: ${{ join(secrets.*, '') != secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Fail when a secret other than github_token is visible
+        if: env.OTHER_SECRET_VISIBLE == 'true'
+        run: |
+          echo "::error::A secret other than github_token is visible to canaries. Remove canaries from its repository access."
+          exit 1
+
   # Runs only this repository's code. Reads earlier runs' job results (not logs)
   # to re-check red nightly canaries on the 2-hour schedule; no secrets.
   plan:
-    if: ${{ !inputs.test_slack && !inputs.repost_run }}
+    needs: secrets-gate
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -78,7 +105,7 @@ jobs:
   # secret, a deployment environment or a job token with write permissions.
   # scripts/test_workflow.py fails if the job gets one.
   canary:
-    needs: plan
+    needs: [secrets-gate, plan]
     if: ${{ needs.plan.outputs.count != '0' }}
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runs-on || 'ubuntu-latest' }}
@@ -93,6 +120,15 @@ jobs:
       run:
         working-directory: ${{ matrix.dir }}
     steps:
+      # A re-run of failed or single jobs keeps the earlier attempt's green
+      # secrets-gate, which checked the secrets visible then, not now.
+      - name: Fail unless secrets-gate ran in this attempt
+        if: ${{ needs.secrets-gate.outputs.run-attempt != github.run_attempt }}
+        working-directory: ${{ github.workspace }}
+        run: |
+          echo "::error::secrets-gate ran in an earlier attempt of this run, so it did not check what is visible now. Use Re-run all jobs (or start a new run), not Re-run failed jobs or a single job."
+          exit 1
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ matrix.repo }}

@@ -6,10 +6,14 @@ Slack secrets are used only by the notify job, through the `slack` environment
 (restricted to main in the repository settings), and that job runs only this
 repository's own code. These tests fail if a workflow change breaks any of it.
 
-A repository's token cannot list organization secrets. Instead `secrets.yml`
-checks the `secrets` context by name each day, on pushes to `main`, and on
-pull requests. On Dependabot pull request runs, the context holds Dependabot
-secrets in place of Actions secrets. So those runs fail on any Dependabot secret
+A repository's token cannot list organization secrets. Instead one job compares
+the `secrets` context's values inside one expression: `no-secrets` in
+`secrets.yml` each day, on pushes to `main` and on pull requests, and
+`secrets-gate` in `canary.yml` before planning, so no canary job starts while a
+secret other than `github_token` is visible. No workflow may contain
+`toJSON(secrets)`: GitHub holds any run of a workflow file that contains it. On
+Dependabot pull request runs, the context holds Dependabot secrets in place of
+Actions secrets. So those runs fail on any Dependabot secret
 visible to this repository. Fork pull request runs get only `github_token`, so
 they prove nothing. Codespaces and Copilot agent organization secrets are not
 covered: they do not reach Actions runs.
@@ -25,6 +29,20 @@ import unittest
 
 WORKFLOWS = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, ".github", "workflows")
 SECRETS = re.compile(r"(?<![\w.-])secrets(?![\w-])")
+# Expressions are case-insensitive and allow spaces inside the call.
+TOJSON_SECRETS = re.compile(r"tojson\s*\(\s*secrets\s*\)", re.IGNORECASE)
+# A status function in a job's `if:` replaces the default success() check, so
+# the job could run after a job it needs failed.
+STATUS_FUNCTION = re.compile(r"\b(always|success|failure|cancelled)\s*\(", re.IGNORECASE)
+
+# The one form of the check, in both secrets.yml and canary.yml. Only `true` or
+# `false` leaves the expression; no step names a secret.
+NO_SECRETS_ENV = {"OTHER_SECRET_VISIBLE": "${{ join(secrets.*, '') != secrets.GITHUB_TOKEN }}"}
+NO_SECRETS_STEP_IF = "env.OTHER_SECRET_VISIBLE == 'true'"
+# What canary.yml's copy adds: permissions on the job (top level in
+# secrets.yml), the skip on Slack-only dispatches, and the attempt it ran in.
+CANARY_GATE_ONLY = ("permissions", "if", "outputs")
+SLACK_ONLY_SKIP = "${{ !inputs.test_slack && !inputs.repost_run }}"
 
 # The canary job installs through these shared actions; setup-uv is the only
 # step that reaches the Actions cache, so every call must set actions-cache none.
@@ -51,6 +69,29 @@ def raw(name):
     # The warning lives in comments, which yq and PyYAML drop, so read the text.
     with open(os.path.join(WORKFLOWS, name)) as f:
         return f.read()
+
+
+def workflow_files():
+    return sorted(f for f in os.listdir(WORKFLOWS) if f.endswith((".yml", ".yaml")))
+
+
+def assert_the_no_secrets_check(test, job):
+    """The job's env holds the one boolean, its only step runs when that is
+    `true` and fails, and nothing else in the job names a secret or gets a
+    permission, an environment or an action."""
+    test.assertEqual(job["env"], NO_SECRETS_ENV)
+    test.assertEqual(job.get("permissions", {}), {})
+    test.assertNotIn("environment", job)
+    test.assertNotIn("needs", job)
+    test.assertNotIn("if", job)
+    test.assertNotIn("continue-on-error", job)
+    test.assertFalse(SECRETS.search(text(job["steps"])))
+    [step] = job["steps"]
+    test.assertEqual(step["if"], NO_SECRETS_STEP_IF)
+    test.assertNotIn("uses", step)
+    test.assertNotIn("continue-on-error", step)
+    test.assertTrue(step["run"].rstrip().endswith("exit 1"))
+    test.assertNotIn("self-hosted", str(job["runs-on"]))
 
 
 def uses(step):
@@ -110,12 +151,41 @@ class CanaryWorkflow(unittest.TestCase):
 
     def test_the_jobs_are_the_ones_these_rules_cover(self):
         # A new job must be classified here before it can run.
-        self.assertEqual(set(self.jobs), {"plan", "canary", "notify"})
+        self.assertEqual(set(self.jobs), {"secrets-gate", "plan", "canary", "notify"})
+
+    def test_no_canary_job_starts_unless_the_secrets_check_passes(self):
+        # The canary jobs need plan, so they wait on it too.
+        assert_the_no_secrets_check(self, {k: v for k, v in self.jobs["secrets-gate"].items() if k not in ("if", "outputs")})
+        self.assertIn(self.jobs["plan"]["needs"], ("secrets-gate", ["secrets-gate"]))
+        self.assertIn("plan", self.jobs["canary"]["needs"])
+        for name in ("plan", "canary"):
+            with self.subTest(job=name):
+                self.assertFalse(STATUS_FUNCTION.search(str(self.jobs[name].get("if", ""))))
+
+    def test_only_a_slack_only_dispatch_skips_the_secrets_check(self):
+        # Skipping it skips planning and every canary through `needs`.
+        self.assertEqual(self.jobs["secrets-gate"]["if"], SLACK_ONLY_SKIP)
+        self.assertNotIn("if", self.jobs["plan"])
+
+    def test_a_canary_job_fails_before_any_install_unless_the_check_ran_in_its_attempt(self):
+        # A re-run of failed or single jobs keeps the earlier attempt's
+        # secrets-gate and plan results; the canary job must notice.
+        self.assertEqual(self.jobs["secrets-gate"]["outputs"], {"run-attempt": "${{ github.run_attempt }}"})
+        self.assertIn("secrets-gate", self.jobs["canary"]["needs"])
+        first = self.jobs["canary"]["steps"][0]
+        self.assertEqual(first["if"], "${{ needs.secrets-gate.outputs.run-attempt != github.run_attempt }}")
+        self.assertNotIn("uses", first)
+        self.assertNotIn("continue-on-error", first)
+        self.assertIn("Re-run all jobs", first["run"])
+        self.assertTrue(first["run"].rstrip().endswith("exit 1"))
+        # The tested checkout isn't there yet, so not the job's default directory.
+        self.assertEqual(first["working-directory"], "${{ github.workspace }}")
 
     def test_the_default_token_is_read_only(self):
         self.assertEqual(self.workflow["permissions"], {"contents": "read"})
 
     def test_only_notify_uses_secrets(self):
+        # Besides the secrets-gate check, which only compares them (above).
         self.assertFalse(SECRETS.search(text({k: v for k, v in self.workflow.items() if k != "jobs"})))
         for name in ("plan", "canary"):
             with self.subTest(job=name):
@@ -261,29 +331,14 @@ class SecretsWorkflow(unittest.TestCase):
     def test_no_top_level_permissions(self):
         self.assertEqual(self.workflow["permissions"], {})
 
-    def test_the_job_grants_nothing(self):
-        job = self.jobs["no-secrets"]
-        self.assertNotIn("environment", job)
-        self.assertEqual(job.get("permissions", {}), {})
-
-    def test_the_only_secrets_reference_is_tojson_in_one_step_env(self):
-        # The top level names no secret; one step reads the whole context. The
-        # workflow's own `name` is the word `secrets`, so skip it here.
+    def test_the_only_secrets_reference_is_the_check(self):
+        # The workflow's own `name` is the word `secrets`, so skip it here.
         top = {k: v for k, v in self.workflow.items() if k not in ("jobs", "name")}
         self.assertFalse(SECRETS.search(text(top)))
-        with_secrets = [s for s in self.jobs["no-secrets"]["steps"] if SECRETS.search(text(s))]
-        self.assertEqual(len(with_secrets), 1)
-        env = with_secrets[0]["env"]
-        self.assertEqual([v for v in env.values() if SECRETS.search(v)], ["${{ toJSON(secrets) }}"])
+        assert_the_no_secrets_check(self, self.jobs["no-secrets"])
 
-    def test_the_only_action_is_checkout_without_credentials(self):
-        for step in self.jobs["no-secrets"]["steps"]:
-            self.assertIn(uses(step), {"", "actions/checkout"})
-            if uses(step) == "actions/checkout":
-                self.assertIs((step.get("with") or {}).get("persist-credentials"), False)
-
-    def test_runner_is_github_hosted(self):
-        self.assertNotIn("self-hosted", str(self.jobs["no-secrets"]["runs-on"]))
+    def test_it_is_the_same_check_as_in_the_canary_workflow(self):
+        self.assertEqual(self.jobs["no-secrets"], {k: v for k, v in load("canary.yml")["jobs"]["secrets-gate"].items() if k not in CANARY_GATE_ONLY})
 
     def test_it_runs_on_every_schedule_push_and_pull_request(self):
         self.assertIn("schedule", self.on)
@@ -292,6 +347,22 @@ class SecretsWorkflow(unittest.TestCase):
         # A required check must report on every PR, so no `paths` filter.
         self.assertIn("pull_request", self.on)
         self.assertNotIn("paths", self.on["pull_request"] or {})
+
+
+class AllWorkflows(unittest.TestCase):
+    def test_no_workflow_dumps_the_secrets_context(self):
+        # Comments too: GitHub holds the run when the file's text contains it.
+        files = workflow_files()
+        self.assertIn("secrets.yml", files)
+        for name in files:
+            with self.subTest(workflow=name):
+                self.assertFalse(TOJSON_SECRETS.search(raw(name)))
+
+    def test_the_dump_pattern_matches_every_spelling(self):
+        for spelling in ("toJSON(secrets)", "tojson(secrets)", "TOJSON( secrets )", "${{ toJson(secrets) }}"):
+            with self.subTest(spelling=spelling):
+                self.assertTrue(TOJSON_SECRETS.search(spelling))
+        self.assertFalse(TOJSON_SECRETS.search("toJSON(secrets.X)"))
 
 
 class TestWorkflow(unittest.TestCase):
