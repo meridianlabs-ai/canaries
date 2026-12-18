@@ -38,8 +38,9 @@ cannot be read. If notify cannot read the earlier runs, a red canary shows
 as turned red and none as recovered. If it cannot read a red canary's last
 record, its failures show as changed. If, with the bot token, it cannot read
 the latest table's ts (none in the newest earlier run's notify log), it
-posts a new table, and its count starts at 1. If that post fails, it does
-not fall back to the webhook; it warns and posts nothing.
+posts a new table, and its count starts at 1. If that post fails (a not-ok
+reply or a transport error), it does not fall back to the webhook and does
+not raise; it warns and posts nothing.
 
 With CANARY_SLACK_BOT_TOKEN and CANARY_SLACK_CHANNEL_ID, the table is a
 Block Kit table with the count line, and each canary that turned red or
@@ -669,8 +670,9 @@ class Slack:
         """Post a message; returns its ts when posted with the bot token.
 
         `blocks` go only with the bot token. The webhook gets `webhook_text`,
-        else `text`. With `fallback` false, a failed bot post warns and posts
-        nothing, rather than going to the webhook.
+        else `text`. With `fallback` false, a failed bot post (a not-ok reply
+        or a transport error from request()) warns and posts nothing, rather
+        than going to the webhook or raising.
         """
         if self.posted:
             time.sleep(1)  # Slack allows about one message a second per channel
@@ -684,20 +686,25 @@ class Slack:
             body["blocks"] = blocks
         if thread_ts:
             body["thread_ts"] = thread_ts
-        response = json.loads(
-            request(
-                "https://slack.com/api/chat.postMessage",
-                json.dumps(body).encode(),
-                {"Content-Type": "application/json; charset=utf-8", "Authorization": f"Bearer {self.bot_token}"},
+        try:
+            response = json.loads(
+                request(
+                    "https://slack.com/api/chat.postMessage",
+                    json.dumps(body).encode(),
+                    {"Content-Type": "application/json; charset=utf-8", "Authorization": f"Bearer {self.bot_token}"},
+                )
             )
-        )
+        except Exception as e:
+            if fallback:
+                raise
+            response = {"ok": False, "error": repr(e)}
         if not response.get("ok"):
             error = f"chat.postMessage failed: {response.get('error')}"
-            if not self.webhook:
-                raise RuntimeError(error)
             if not fallback:
                 print(f"::warning::{error}; not falling back to the webhook, posting nothing.")
                 return None
+            if not self.webhook:
+                raise RuntimeError(error)
             # Still get the post out: webhook from here on, without threads.
             print(f"::warning::{error}; falling back to the webhook without thread replies.")
             self.bot_token = None

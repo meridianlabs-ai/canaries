@@ -1000,6 +1000,17 @@ class Main(unittest.TestCase):
         self.assertEqual(texts(posts)[0], counted("Canaries: 6 red, 0 green. Failures changed: f."))
         self.assertTrue(texts(posts)[1].startswith("Canary `f` failures changed."))
 
+    def test_a_failing_post_with_no_table_found_does_not_fail_the_job(self):
+        """With the bot token alone, no change and no table to edit, a failed
+        post (a not-ok reply or a transport error) warns and posts nothing."""
+        for failure in [{"bot_error": "missing_scope"}, {"raise_on": "chat.postMessage"}]:
+            with self.subTest(**failure):
+                logs = {}
+                self.run_main(self.quiet_runs(logs, table=""), self.BOT, logs, **failure)
+                self.assertIn("::warning::chat.postMessage failed: ", self.output)
+                self.assertIn("Posted no table.", self.output)
+                self.assertIsNone(notify.table_record(self.output))
+
     def test_the_nightly_run_is_like_any_other(self):
         logs = {}
         table = f"canary-table: 1700000000.5 1 {red_green(a='red', b='green')} Canaries: 2 red, 1 green. Turned red: a, c."
@@ -1637,6 +1648,22 @@ class SlackFallback(unittest.TestCase):
             self.assertIsNone(slack.post("table", fallback=False))
         self.assertEqual(calls, ["https://slack.com/api/chat.postMessage"])
         self.assertIn("::warning::chat.postMessage failed: invalid_blocks; not falling back", out.getvalue())
+
+    def test_a_failing_bot_post_without_fallback_never_raises(self):
+        """With `fallback` false, a not-ok reply without a webhook, and a
+        request that fails in transport with or without one, warn and post nothing."""
+        not_ok = lambda *a, **k: json.dumps({"ok": False, "error": "missing_scope"}).encode()
+
+        def unreachable(*a, **k):
+            raise notify.urllib.error.URLError("boom")
+
+        for fake, webhook in [(not_ok, None), (unreachable, None), (unreachable, "https://hooks.example/abc")]:
+            with self.subTest(fake=fake.__name__, webhook=webhook):
+                out = io.StringIO()
+                with mock.patch.object(notify, "request", fake), contextlib.redirect_stdout(out):
+                    self.assertIsNone(notify.Slack("xoxb-test", "C123", webhook).post("table", fallback=False))
+                self.assertIn("::warning::chat.postMessage failed: ", out.getvalue())
+                self.assertIn("posting nothing.", out.getvalue())
 
     def test_a_failing_bot_post_without_a_webhook_raises(self):
         slack = notify.Slack("xoxb-test", "C123", None)
