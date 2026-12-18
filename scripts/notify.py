@@ -11,11 +11,12 @@ run, else its last result in the earlier runs. A new table goes out when a
 canary turns red, when the set of a red canary's failed tests changes, and
 when a canary recovers, whatever schedule started the run. Its text line
 names those changes. Otherwise notify edits the latest table, so that its
-cells link the newest runs. Under the text line, a count line says how many
+cells link the newest runs; if the edit fails (say the table was deleted),
+it posts a new table instead. Under the text line, a count line says how many
 runs in a row have had the same red and green canaries, and the time of the
 latest. A run whose set of (canary, red or green) pairs matches the latest
 table's adds one to its count, whether it edits that table or posts a new
-one for changed failed tests. Any other run starts the count at 1: a canary
+one for changed failed tests or a failed edit. Any other run starts the count at 1: a canary
 turned red, recovered, was added or was removed. Standard library only.
 
 A red part's failed tests come from the `canary-failed:` lines its job writes
@@ -713,15 +714,14 @@ class Slack:
         return response["ts"]
 
     def update(self, ts, text, blocks):
-        """Edit the message at `ts` (chat.update); a no-op on the webhook path.
+        """Edit the message at `ts` (chat.update); returns whether it did.
 
-        On a failed edit it warns and returns: the table is already posted, so
-        the edit only refreshes its counts and links, which the next run tries
-        again. A failed edit is a not-ok reply or a transport error from
-        request().
+        A no-op on the webhook path. On a failed edit, a not-ok reply or a
+        transport error from request(), it warns and returns false, so that
+        the caller can post a new table instead.
         """
         if not self.threads:
-            return
+            return False
         body = {"channel": self.channel, "ts": ts, "text": text, "blocks": blocks, "link_names": False, "unfurl_links": False, "unfurl_media": False}
         try:
             response = json.loads(
@@ -731,10 +731,12 @@ class Slack:
                     {"Content-Type": "application/json; charset=utf-8", "Authorization": f"Bearer {self.bot_token}"},
                 )
             )
-            if not response.get("ok"):
-                print(f"::warning::chat.update failed: {response.get('error')}")
+            if response.get("ok"):
+                return True
+            print(f"::warning::chat.update failed: {response.get('error')}")
         except Exception as e:
             print(f"::warning::chat.update failed: {e!r}")
+        return False
 
 
 def job_url(server, repo, job):
@@ -938,17 +940,20 @@ def main():
     latest = latest_table() if slack.threads and not repost else None
     count = latest.count + 1 if latest and latest.red_green == red_green else 1
     count_line = f"\n{count_text(count, run['created_at'])}" if slack.threads else ""
+    # With no change, a table that can't be edited (deleted, or Slack
+    # unreachable) gets a new one, as when there's none to edit.
     must_post = bool(turned_red or changed or recovered or repost)
     ts = None
-    if must_post or (slack.threads and not latest):
+    if latest and not must_post:
+        edited = summary_text(table) + latest.changes
+        print(f"No change; editing the table at {latest.ts}: this run's counts, its changes kept.")
+        if slack.update(latest.ts, edited + count_line, table_blocks(edited + count_line, table)):
+            ts, text = latest.ts, edited
+    if must_post or (slack.threads and not ts):
         ts = slack.post(text + count_line, table_blocks(text + count_line, table), webhook_text=plain_table(text, table), fallback=must_post)
         print(f"Posted the table: {text}" if ts or must_post else "Posted no table.")
     elif not slack.threads:
         print("No change, and the webhook can't edit the table; nothing to post.")
-    else:
-        ts, text = latest.ts, summary_text(table) + latest.changes
-        print(f"No change; editing the table at {ts}: this run's counts, its changes kept.")
-        slack.update(ts, text + count_line, table_blocks(text + count_line, table))
     if ts:
         print(table_line(ts, count, red_green, text))
     print("\n".join(state_lines[name] for name in reported if name in state_lines))

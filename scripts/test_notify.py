@@ -712,6 +712,7 @@ class FakeServices:
         self.listings = []
         self.raise_on = None  # a substring of a GET url that should fail
         self.bot_error = None  # with a value, chat.postMessage answers not ok with it
+        self.update_error = None  # with a value, chat.update answers not ok with it
 
     def __call__(self, url, data=None, headers=None, opener=None, read=None):
         if self.raise_on and self.raise_on in url:  # a GET or a Slack post that fails to reach its server
@@ -721,6 +722,8 @@ class FakeServices:
             self.posts.append((url, body))
             if self.bot_error and "chat.postMessage" in url:
                 return json.dumps({"ok": False, "error": self.bot_error})
+            if self.update_error and "chat.update" in url:
+                return json.dumps({"ok": False, "error": self.update_error})
             return json.dumps({"ok": True, "ts": f"{len(self.posts)}.0"})
         parts = urlsplit(url)
         path, query = parts.path.split("/repos/o/r/", 1)[1], parse_qs(parts.query)
@@ -785,11 +788,12 @@ class Main(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def run_main(self, runs, env, logs=None, raise_on=None, bot_error=None):
+    def run_main(self, runs, env, logs=None, raise_on=None, bot_error=None, update_error=None):
         fake = FakeServices(runs)
         fake.logs = logs or {}
         fake.raise_on = raise_on
         fake.bot_error = bot_error
+        fake.update_error = update_error
         out = io.StringIO()
         with mock.patch.dict(os.environ, {**ENV, **env}, clear=True), mock.patch.object(notify, "request", fake), mock.patch.object(notify.time, "sleep"), contextlib.redirect_stdout(out):
             try:
@@ -1023,12 +1027,19 @@ class Main(unittest.TestCase):
         logs = {}
         self.assertEqual(self.run_main(self.quiet_runs(logs), self.WEBHOOK, logs), [])
 
-    def test_a_failing_edit_warns_and_keeps_the_ts(self):
-        logs = {}
-        posts = self.run_main(self.quiet_runs(logs), self.BOT, logs, raise_on="chat.update")
-        self.assertEqual(posts, [])
-        self.assertIn("::warning::chat.update failed:", self.output)
-        self.assertEqual(notify.table_record(self.output)[0], "1700000000.5")
+    def test_a_failing_edit_posts_a_new_table(self):
+        """An edit that Slack refuses (the table was deleted) or cannot take
+        is not retried on the old ts: the run posts a new table, and its count
+        goes on, so the next run edits the new one."""
+        table = f"canary-table: 1700000000.5 4 {red_green(a='red', b='green')} Canaries: 2 red, 1 green. Turned red: a, c."
+        for failure in [{"update_error": "message_not_found"}, {"raise_on": "chat.update"}]:
+            with self.subTest(**failure):
+                logs = {}
+                posts = self.run_main(self.quiet_runs(logs, table=table), self.BOT, logs, **failure)
+                self.assertIn("::warning::chat.update failed:", self.output)
+                new = [(url, body["text"]) for url, body in posts if "chat.update" not in url]
+                self.assertEqual(new, [("https://slack.com/api/chat.postMessage", counted("Canaries: 1 red, 1 green.", 5))])
+                self.assertEqual(notify.table_record(self.output), (f"{len(posts)}.0", 5, red_green(a="red", b="green"), ""))
 
     def test_recovery_starts_the_count_again(self):
         logs = {}
@@ -1683,7 +1694,7 @@ class SlackUpdate(unittest.TestCase):
 
         slack = notify.Slack("xoxb-test", "C123", "https://hooks.example/abc")
         with mock.patch.object(notify, "request", fake_request):
-            slack.update("1700000000.5", "edited text", [{"type": "table", "rows": []}])
+            self.assertIs(slack.update("1700000000.5", "edited text", [{"type": "table", "rows": []}]), True)
         url, body = calls[0]
         self.assertEqual(url, "https://slack.com/api/chat.update")
         self.assertEqual((body["channel"], body["ts"], body["text"]), ("C123", "1700000000.5", "edited text"))
@@ -1696,12 +1707,12 @@ class SlackUpdate(unittest.TestCase):
             slack.update("1.0", "edited text", [])
         self.assertEqual(calls, [])
 
-    def test_a_failing_update_warns_and_returns(self):
+    def test_a_failing_update_warns_and_returns_false(self):
         fake = lambda *a, **k: json.dumps({"ok": False, "error": "message_not_found"}).encode()
         slack = notify.Slack("xoxb-test", "C123", None)
         out = io.StringIO()
         with mock.patch.object(notify, "request", fake), contextlib.redirect_stdout(out):
-            slack.update("1.0", "edited text", [])  # does not raise
+            self.assertIs(slack.update("1.0", "edited text", []), False)  # does not raise
         self.assertIn("::warning::chat.update failed: message_not_found", out.getvalue())
 
 
