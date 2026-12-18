@@ -1079,7 +1079,8 @@ class Main(unittest.TestCase):
             100: [job("secrets-gate", "success", id=1, run_id=100), job("plan", "success", id=2, run_id=100), job("inspect_ai", "success", id=3, run_id=100)],
         }
         posts = self.run_main(runs, {**self.BOT, **self.NIGHTLY})
-        self.assertEqual(posts[0][1]["text"], "Canaries: 0 red, 1 green.")
+        # No earlier run, so no table to edit: a new table, its count at 1.
+        self.assertEqual(posts[0][1]["text"], counted("Canaries: 0 red, 1 green."))
         self.assertEqual(table_rows(posts[0][1]["blocks"]), [[("ai", "https://github.com/o/r/actions/runs/100/job/3")], ["large_green_circle"]])
 
     def test_a_failed_secrets_check_posts_one_plain_message(self):
