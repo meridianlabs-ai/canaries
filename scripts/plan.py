@@ -21,7 +21,7 @@ import os
 import re
 import sys
 
-from notify import GitHub, previous_state
+from notify import NOT_CANARIES, GitHub, previous_state
 
 CADENCE_BY_CRON = {"0 */2 * * *": {"2h"}, "30 5 * * *": {"2h", "nightly"}}
 RECHECK_CRON = "0 */2 * * *"
@@ -132,8 +132,8 @@ def jobs(canary):
 for e in entries:
     if not valid(e.get("name")):
         sys.exit(f"canary name {e.get('name')!r} must be {RULE}")
-    if e["name"] in {"plan", "notify"}:
-        sys.exit("plan and notify are the workflow's own job names; a canary can't use them")
+    if e["name"] in NOT_CANARIES:
+        sys.exit(f"{', '.join(sorted(NOT_CANARIES))} are the workflow's own job names; a canary can't use them")
     if e.get("ref") != "main":
         sys.exit(f"{e['name']}: ref must be 'main', not {e.get('ref')!r}")
     no_git_url(e["name"], "install", e.get("install"))

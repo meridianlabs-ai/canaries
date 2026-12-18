@@ -17,7 +17,15 @@ install-with:
   versions: unlocked
   project-uv-settings: ignore
   extras: dev
-  also-install-unlocked: ./tests/local_eval
+  # Temporary hold. pyarrow-stubs 26.0.1.20261216 types the requested_schema
+  # parameter of Table.__arrow_c_stream__ as CapsuleType | None. The Arrow
+  # PyCapsule protocol, and arro3's copy of it that deltalake uses, type it as
+  # object | None, so pyright no longer accepts a pyarrow Table as deltalake's
+  # data. The change came in https://github.com/zen-xu/pyarrow-stubs/pull/303
+  # Remove when a pyarrow-stubs release types it as object | None again.
+  also-install-unlocked: |
+    ./tests/local_eval
+    pyarrow-stubs<26.0.1.20261216
 test: |
   # setup-uv exports UV_PYTHON for the install; unset it so the tests that build
   # venvs for other Python versions get the version they ask for.
