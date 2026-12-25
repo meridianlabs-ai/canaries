@@ -15,12 +15,6 @@ install-with:
   versions: unlocked
   project-uv-settings: ignore
   extras: dev
-  # Temporary hold. pyarrow-stubs 26.0.1.20261216 has no pa.nulls overload
-  # for a plain DataType, and pa.Field defaults to Field[DataType], so mypy
-  # rejects pa.nulls(n, type=field.type), which pyarrow accepts. Remove when
-  # a pyarrow-stubs release accepts any DataType in pa.nulls.
-  also-install-unlocked: |
-    pyarrow-stubs<26.0.1.20261216
 test: |
   # scout's Python jobs check out without the ts-mono submodule; with it, mypy
   # would also check ts-mono's Python fixtures.
